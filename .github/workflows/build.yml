@@ -1,0 +1,108 @@
+name: Build Native Screen Recorder APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Android SDK & NDK paths
+        id: sdk
+        run: |
+          NDK_PATH="${ANDROID_NDK_HOME:-$(ls -d "$ANDROID_HOME/ndk/"* | sort -V | tail -n 1)}"
+          BUILD_TOOLS_PATH="$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)"
+          PLATFORM_PATH="$(ls -d "$ANDROID_HOME/platforms/android-"* | sort -V | tail -n 1)"
+
+          echo "NDK=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "BUILD_TOOLS=$BUILD_TOOLS_PATH" >> "$GITHUB_ENV"
+          echo "PLATFORM=$PLATFORM_PATH" >> "$GITHUB_ENV"
+
+          echo "Using NDK: $NDK_PATH"
+          echo "Using Build-Tools: $BUILD_TOOLS_PATH"
+          echo "Using Platform: $PLATFORM_PATH"
+
+      - name: Compile C++ NDK (librecorder.so - arm64-v8a)
+        run: |
+          cmake -S cpp -B build/cmake \
+            -GNinja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-29 \
+            -DCMAKE_BUILD_TYPE=Release
+
+          cmake --build build/cmake
+
+          mkdir -p build/apk_staging/lib/arm64-v8a
+          cp build/cmake/librecorder.so build/apk_staging/lib/arm64-v8a/
+
+      - name: Compile Android Resources (aapt2)
+        run: |
+          mkdir -p build/res build/gen
+
+          "$BUILD_TOOLS/aapt2" compile --dir res -o build/res/resources.zip
+
+          "$BUILD_TOOLS/aapt2" link \
+            -I "$PLATFORM/android.jar" \
+            --manifest AndroidManifest.xml \
+            --java build/gen \
+            --min-sdk-version 29 \
+            --target-sdk-version 34 \
+            -o build/unaligned.apk \
+            build/res/resources.zip
+
+      - name: Compile Java & DEX (javac + d8)
+        run: |
+          mkdir -p build/classes
+          find java build/gen -name "*.java" > build/sources.txt
+
+          javac -source 11 -target 11 \
+            -classpath "$PLATFORM/android.jar" \
+            -d build/classes \
+            @build/sources.txt
+
+          "$BUILD_TOOLS/d8" \
+            --min-api 29 \
+            --lib "$PLATFORM/android.jar" \
+            --output build/apk_staging \
+            $(find build/classes -name "*.class")
+
+      - name: Package, Zipalign & Sign APK
+        run: |
+          cp build/unaligned.apk build/unsigned.apk
+
+          (
+            cd build/apk_staging
+            zip -u ../unsigned.apk classes.dex
+            zip -u -0 ../unsigned.apk lib/arm64-v8a/librecorder.so
+          )
+
+          "$BUILD_TOOLS/zipalign" -f -p 4 build/unsigned.apk build/aligned.apk
+
+          keytool -genkeypair -v \
+            -keystore build/release.keystore \
+            -alias recorderkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass android -keypass android \
+            -dname "CN=Ishaq, OU=Dev, O=CustomRecorder, L=ID, ST=ID, C=ID"
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks build/release.keystore \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --ks-key-alias recorderkey \
+            --out ScreenRecorder-arm64.apk \
+            build/aligned.apk
+
+      - name: Upload Signed APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScreenRecorder-arm64
+          path: ScreenRecorder-arm64.apk
+          if-no-files-found: error
