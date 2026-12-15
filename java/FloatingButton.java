@@ -17,6 +17,7 @@ import android.widget.TextView;
 
 public class FloatingButton {
     public interface Listener {
+        void onButtonTapped();
         void onCountdownFinished();
     }
 
@@ -28,7 +29,7 @@ public class FloatingButton {
     private final Listener listener;
 
     private boolean isAdded = false;
-    private boolean isCountingDown = false;
+    private boolean isBusy = false;
     private Runnable countdownRunnable;
 
     public FloatingButton(Context context, Listener listener) {
@@ -78,7 +79,7 @@ public class FloatingButton {
 
             @Override
             public boolean onTouch(View v, MotionEvent event) {
-                if (isCountingDown) return true;
+                if (isBusy) return true;
 
                 switch (event.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
@@ -104,7 +105,10 @@ public class FloatingButton {
 
                     case MotionEvent.ACTION_UP:
                         if (!moved) {
-                            startCountdown();
+                            isBusy = true;
+                            if (listener != null) {
+                                listener.onButtonTapped();
+                            }
                         }
                         return true;
                 }
@@ -125,39 +129,40 @@ public class FloatingButton {
         });
     }
 
-    private void resetVisual() {
-        isCountingDown = false;
+    public void resetVisual() {
+        isBusy = false;
         buttonView.setText("REC");
         buttonView.setTextColor(Color.parseColor("#FF453A"));
         buttonView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
     }
 
-    private void startCountdown() {
-        isCountingDown = true;
-        final int[] count = {3};
+    public void startCountdown() {
+        mainHandler.post(() -> {
+            isBusy = true;
+            final int[] count = {3};
 
-        countdownRunnable = new Runnable() {
-            @Override
-            public void run() {
-                if (count[0] > 0) {
-                    buttonView.setText(String.valueOf(count[0]));
-                    buttonView.setTextColor(Color.WHITE);
-                    buttonView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-                    count[0]--;
-                    mainHandler.postDelayed(this, 1000L);
-                } else {
-                    // Sembunyikan tombol dulu, beri jeda 60ms agar layar bersih 100%
-                    buttonView.setVisibility(View.GONE);
-                    isCountingDown = false;
-                    mainHandler.postDelayed(() -> {
-                        if (listener != null) {
-                            listener.onCountdownFinished();
-                        }
-                    }, 60L);
+            countdownRunnable = new Runnable() {
+                @Override
+                public void run() {
+                    if (count[0] > 0) {
+                        buttonView.setText(String.valueOf(count[0]));
+                        buttonView.setTextColor(Color.WHITE);
+                        buttonView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+                        count[0]--;
+                        mainHandler.postDelayed(this, 1000L);
+                    } else {
+                        buttonView.setVisibility(View.GONE);
+                        isBusy = false;
+                        mainHandler.postDelayed(() -> {
+                            if (listener != null) {
+                                listener.onCountdownFinished();
+                            }
+                        }, 60L);
+                    }
                 }
-            }
-        };
-        mainHandler.post(countdownRunnable);
+            };
+            mainHandler.post(countdownRunnable);
+        });
     }
 
     public void destroy() {

@@ -13,6 +13,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Fetch FDK-AAC source
+        run: |
+          rm -rf cpp/fdk-aac
+          git clone --depth 1 https://github.com/mstorsjo/fdk-aac.git cpp/fdk-aac
+
       - name: Setup Android SDK & NDK paths
         id: sdk
         run: |
@@ -24,18 +29,15 @@ jobs:
           echo "BUILD_TOOLS=$BUILD_TOOLS_PATH" >> "$GITHUB_ENV"
           echo "PLATFORM=$PLATFORM_PATH" >> "$GITHUB_ENV"
 
-          echo "Using NDK: $NDK_PATH"
-          echo "Using Build-Tools: $BUILD_TOOLS_PATH"
-          echo "Using Platform: $PLATFORM_PATH"
-
-      - name: Compile C++ NDK (librecorder.so - arm64-v8a)
+      - name: Compile C++ NDK + FDK-AAC (librecorder.so - arm64-v8a)
         run: |
           cmake -S cpp -B build/cmake \
             -GNinja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-29 \
-            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF
 
           cmake --build build/cmake
 

@@ -1,9 +1,12 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(recorder LANGUAGES CXX)
+project(recorder LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+add_subdirectory(fdk-aac)
 
 add_library(
     recorder
@@ -39,6 +42,7 @@ find_library(log-lib log REQUIRED)
 target_link_libraries(
     recorder
     PRIVATE
+    fdk-aac
     ${android-lib}
     ${mediandk-lib}
     ${egl-lib}

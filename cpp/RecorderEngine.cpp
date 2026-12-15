@@ -6,9 +6,11 @@
 #include <thread>
 #include <atomic>
 #include <memory>
+#include <vector>
+#include <mutex>
 #include <cstring>
 
-// Sertakan unit kompilasi internal dalam satu terjemahan bersih
+#include "aacenc_lib.h"
 #include "MediaMuxerPipe.cpp"
 #include "GlRenderer.cpp"
 
@@ -21,21 +23,18 @@ constexpr int32_t kColorFormatSurface = 0x7F000789;
 constexpr int32_t kBitrateModeVBR     = 1;
 constexpr int32_t kHevcProfileMain    = 0x01;
 constexpr int32_t kHevcMainTierLvl51  = 0x10000;
-constexpr int32_t kAacObjectLC        = 2;
 
 class RecorderEngine {
 public:
-    int prepare(int fd, int canvasW, int canvasH, int gameW, int gameH,
-                int fps, int videoBitrate, int sampleRate, int channelCount, int audioBitrate) {
-        muxer_ = std::make_unique<MediaMuxerPipe>(fd);
+    int prepareVideo(int fd, int encW, int encH, int orientationDegrees, bool rotate90,
+                     int fps, int videoBitrate) {
+        muxer_ = std::make_unique<MediaMuxerPipe>(fd, orientationDegrees);
         if (!muxer_->isValid()) {
             return -1;
         }
 
-        // 1. Konfigurasi Hardware VPU H.265 (Unisoc OMX.sprd.h265.encoder)
         videoCodec_ = AMediaCodec_createCodecByName("OMX.sprd.h265.encoder");
         if (!videoCodec_) {
-            ENG_LOGI("Fallback ke encoder video/hevc default");
             videoCodec_ = AMediaCodec_createEncoderByType("video/hevc");
         }
         if (!videoCodec_) {
@@ -45,8 +44,8 @@ public:
 
         AMediaFormat* vFmt = AMediaFormat_new();
         AMediaFormat_setString(vFmt, AMEDIAFORMAT_KEY_MIME, "video/hevc");
-        AMediaFormat_setInt32(vFmt, AMEDIAFORMAT_KEY_WIDTH, canvasW);
-        AMediaFormat_setInt32(vFmt, AMEDIAFORMAT_KEY_HEIGHT, canvasH);
+        AMediaFormat_setInt32(vFmt, AMEDIAFORMAT_KEY_WIDTH, encW);
+        AMediaFormat_setInt32(vFmt, AMEDIAFORMAT_KEY_HEIGHT, encH);
         AMediaFormat_setInt32(vFmt, AMEDIAFORMAT_KEY_BIT_RATE, videoBitrate);
         AMediaFormat_setInt32(vFmt, AMEDIAFORMAT_KEY_FRAME_RATE, fps);
         AMediaFormat_setInt32(vFmt, AMEDIAFORMAT_KEY_I_FRAME_INTERVAL, 1);
@@ -71,53 +70,92 @@ public:
             return -1;
         }
 
-        // 2. Konfigurasi Encoder Audio AAC-LC (48kHz Stereo)
-        audioCodec_ = AMediaCodec_createEncoderByType("audio/mp4a-latm");
-        if (!audioCodec_) {
-            ENG_LOGE("Gagal membuat encoder audio/mp4a-latm");
-            ANativeWindow_release(encoderWindow);
+        renderer_ = std::make_unique<GlRenderer>();
+        int texId = renderer_->init(encoderWindow, encW, encH, rotate90);
+        if (texId < 0) {
             return -1;
         }
+
+        if (AMediaCodec_start(videoCodec_) != AMEDIA_OK) {
+            ENG_LOGE("Gagal start videoCodec");
+            return -1;
+        }
+
+        running_.store(true);
+        videoDrainThread_ = std::thread(&RecorderEngine::drainVideoLoop, this);
+        return texId;
+    }
+
+    bool configureAudio(bool enable, int sampleRate, int channelCount, int audioBitrate) {
+        std::lock_guard<std::mutex> lock(aacMutex_);
+        if (!muxer_) return false;
+
+        if (!enable) {
+            hasAudio_ = false;
+            muxer_->disableAudioTrack();
+            return true;
+        }
+
+        if (aacEncOpen(&aacEnc_, 0, static_cast<UINT>(channelCount)) != AACENC_OK) {
+            ENG_LOGE("aacEncOpen gagal");
+            hasAudio_ = false;
+            muxer_->disableAudioTrack();
+            return false;
+        }
+
+        CHANNEL_MODE chMode = (channelCount == 1) ? MODE_1 : MODE_2;
+        bool ok = true;
+        ok &= (aacEncoder_SetParam(aacEnc_, AACENC_AOT, 2) == AACENC_OK); // AAC-LC
+        ok &= (aacEncoder_SetParam(aacEnc_, AACENC_SAMPLERATE, static_cast<UINT>(sampleRate)) == AACENC_OK);
+        ok &= (aacEncoder_SetParam(aacEnc_, AACENC_CHANNELMODE, chMode) == AACENC_OK);
+        ok &= (aacEncoder_SetParam(aacEnc_, AACENC_CHANNELORDER, 1) == AACENC_OK);
+        ok &= (aacEncoder_SetParam(aacEnc_, AACENC_BITRATEMODE, 0) == AACENC_OK);
+        ok &= (aacEncoder_SetParam(aacEnc_, AACENC_BITRATE, static_cast<UINT>(audioBitrate)) == AACENC_OK);
+        ok &= (aacEncoder_SetParam(aacEnc_, AACENC_TRANSMUX, TT_MP4_RAW) == AACENC_OK);
+        ok &= (aacEncoder_SetParam(aacEnc_, AACENC_AFTERBURNER, 1) == AACENC_OK);
+
+        if (!ok || aacEncEncode(aacEnc_, nullptr, nullptr, nullptr, nullptr) != AACENC_OK) {
+            ENG_LOGE("Konfigurasi FDK-AAC gagal");
+            aacEncClose(&aacEnc_);
+            aacEnc_ = nullptr;
+            hasAudio_ = false;
+            muxer_->disableAudioTrack();
+            return false;
+        }
+
+        AACENC_InfoStruct encInfo{};
+        if (aacEncInfo(aacEnc_, &encInfo) != AACENC_OK) {
+            ENG_LOGE("aacEncInfo gagal");
+            aacEncClose(&aacEnc_);
+            aacEnc_ = nullptr;
+            hasAudio_ = false;
+            muxer_->disableAudioTrack();
+            return false;
+        }
+
+        sampleRate_ = sampleRate;
+        channelCount_ = channelCount;
+        aacFrameLength_ = static_cast<int>(encInfo.frameLength);
+        aacOutBuf_.resize(std::max<size_t>(encInfo.maxOutBufBytes, 8192));
+        pcmAccumulator_.clear();
+        firstAudioPtsUs_ = -1;
+        totalEncodedSamples_ = 0;
 
         AMediaFormat* aFmt = AMediaFormat_new();
         AMediaFormat_setString(aFmt, AMEDIAFORMAT_KEY_MIME, "audio/mp4a-latm");
         AMediaFormat_setInt32(aFmt, AMEDIAFORMAT_KEY_SAMPLE_RATE, sampleRate);
         AMediaFormat_setInt32(aFmt, AMEDIAFORMAT_KEY_CHANNEL_COUNT, channelCount);
         AMediaFormat_setInt32(aFmt, AMEDIAFORMAT_KEY_BIT_RATE, audioBitrate);
-        AMediaFormat_setInt32(aFmt, "aac-profile", kAacObjectLC);
-        AMediaFormat_setInt32(aFmt, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, 16384);
+        AMediaFormat_setInt32(aFmt, "aac-profile", 2);
+        AMediaFormat_setBuffer(aFmt, "csd-0", encInfo.confBuf, encInfo.confSize);
 
-        status = AMediaCodec_configure(
-            audioCodec_, aFmt, nullptr, nullptr, AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
+        muxer_->registerAudioTrack(aFmt);
         AMediaFormat_delete(aFmt);
 
-        if (status != AMEDIA_OK) {
-            ENG_LOGE("AMediaCodec_configure audio gagal: %d", status);
-            ANativeWindow_release(encoderWindow);
-            return -1;
-        }
-
-        // 3. Inisialisasi Zero-Copy GL Renderer
-        renderer_ = std::make_unique<GlRenderer>();
-        int texId = renderer_->init(encoderWindow, canvasW, canvasH, gameW, gameH);
-        if (texId < 0) {
-            return -1;
-        }
-
-        // 4. Jalankan kedua codec dan thread penarik bitstream
-        if (AMediaCodec_start(videoCodec_) != AMEDIA_OK ||
-            AMediaCodec_start(audioCodec_) != AMEDIA_OK) {
-            ENG_LOGE("Gagal start AMediaCodec");
-            return -1;
-        }
-
-        running_.store(true);
-        videoDrainThread_ = std::thread(&RecorderEngine::drainVideoLoop, this);
-        audioDrainThread_ = std::thread(&RecorderEngine::drainAudioLoop, this);
-
-        ENG_LOGI("RecorderEngine SIAP (VPU H.265 %d bps VBR + AAC %d bps)",
-                 videoBitrate, audioBitrate);
-        return texId;
+        hasAudio_ = true;
+        ENG_LOGI("FDK-AAC aktif: %d Hz, %d ch, %d bps, frameLen=%d",
+                 sampleRate, channelCount, audioBitrate, aacFrameLength_);
+        return true;
     }
 
     void attachSurfaceTexture(JNIEnv* env, jobject jSurfaceTexture) {
@@ -132,46 +170,126 @@ public:
         }
     }
 
-    void pushAudioPcm(const uint8_t* pcmData, size_t length, int64_t ptsUs) {
-        if (!running_.load() || !audioCodec_ || !pcmData || length == 0) return;
+    void pushAudioPcm(const uint8_t* pcmData, size_t lengthBytes, int64_t ptsUs) {
+        if (!running_.load() || !pcmData || lengthBytes < 2) return;
 
-        size_t offset = 0;
-        while (offset < length && running_.load()) {
-            ssize_t idx = AMediaCodec_dequeueInputBuffer(audioCodec_, 10000);
-            if (idx < 0) continue;
+        std::lock_guard<std::mutex> lock(aacMutex_);
+        if (!hasAudio_ || !aacEnc_) return;
 
-            size_t bufCap = 0;
-            uint8_t* dst = AMediaCodec_getInputBuffer(audioCodec_, static_cast<size_t>(idx), &bufCap);
-            if (!dst) continue;
+        if (firstAudioPtsUs_ < 0) {
+            firstAudioPtsUs_ = ptsUs;
+        }
 
-            size_t chunk = (length - offset < bufCap) ? (length - offset) : bufCap;
-            std::memcpy(dst, pcmData + offset, chunk);
-            AMediaCodec_queueInputBuffer(
-                audioCodec_, static_cast<size_t>(idx), 0, chunk,
-                static_cast<uint64_t>(ptsUs), 0);
-            offset += chunk;
+        const size_t numNewSamples = lengthBytes / sizeof(int16_t);
+        const auto* samples = reinterpret_cast<const int16_t*>(pcmData);
+        pcmAccumulator_.insert(pcmAccumulator_.end(), samples, samples + numNewSamples);
+
+        const size_t samplesPerFrame =
+            static_cast<size_t>(aacFrameLength_) * static_cast<size_t>(channelCount_);
+
+        size_t readOffset = 0;
+        while (pcmAccumulator_.size() - readOffset >= samplesPerFrame) {
+            void* inBuffer[] = { pcmAccumulator_.data() + readOffset };
+            INT inBufferIds[] = { IN_AUDIO_DATA };
+            INT inBufferSize[] = { static_cast<INT>(samplesPerFrame * sizeof(int16_t)) };
+            INT inBufferElSize[] = { sizeof(int16_t) };
+
+            AACENC_BufDesc inBufDesc{};
+            inBufDesc.numBufs = 1;
+            inBufDesc.bufs = inBuffer;
+            inBufDesc.bufferIdentifiers = inBufferIds;
+            inBufDesc.bufSizes = inBufferSize;
+            inBufDesc.bufElSizes = inBufferElSize;
+
+            void* outBuffer[] = { aacOutBuf_.data() };
+            INT outBufferIds[] = { OUT_BITSTREAM_DATA };
+            INT outBufferSize[] = { static_cast<INT>(aacOutBuf_.size()) };
+            INT outBufferElSize[] = { sizeof(UCHAR) };
+
+            AACENC_BufDesc outBufDesc{};
+            outBufDesc.numBufs = 1;
+            outBufDesc.bufs = outBuffer;
+            outBufDesc.bufferIdentifiers = outBufferIds;
+            outBufDesc.bufSizes = outBufferSize;
+            outBufDesc.bufElSizes = outBufferElSize;
+
+            AACENC_InArgs inArgs{};
+            inArgs.numInSamples = static_cast<INT>(samplesPerFrame);
+            inArgs.numAncBytes = 0;
+
+            AACENC_OutArgs outArgs{};
+            AACENC_ERROR err = aacEncEncode(aacEnc_, &inBufDesc, &outBufDesc, &inArgs, &outArgs);
+            if (err == AACENC_OK && outArgs.numOutBytes > 0 && muxer_) {
+                int64_t framePtsUs =
+                    firstAudioPtsUs_ + (totalEncodedSamples_ * 1000000LL) / sampleRate_;
+                muxer_->writeAudioSample(
+                    aacOutBuf_.data(),
+                    static_cast<size_t>(outArgs.numOutBytes),
+                    framePtsUs,
+                    0
+                );
+            }
+
+            totalEncodedSamples_ += aacFrameLength_;
+            readOffset += samplesPerFrame;
+        }
+
+        if (readOffset > 0) {
+            pcmAccumulator_.erase(pcmAccumulator_.begin(),
+                                  pcmAccumulator_.begin() + static_cast<ptrdiff_t>(readOffset));
         }
     }
 
     void stop() {
         if (!running_.exchange(false)) return;
-        ENG_LOGI("Menghentikan RecorderEngine...");
 
         if (videoCodec_) {
             AMediaCodec_signalEndOfInputStream(videoCodec_);
         }
 
-        if (audioCodec_) {
-            ssize_t idx = AMediaCodec_dequeueInputBuffer(audioCodec_, 20000);
-            if (idx >= 0) {
-                AMediaCodec_queueInputBuffer(
-                    audioCodec_, static_cast<size_t>(idx), 0, 0, 0,
-                    AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
-            }
+        if (videoDrainThread_.joinable()) {
+            videoDrainThread_.join();
         }
 
-        if (videoDrainThread_.joinable()) videoDrainThread_.join();
-        if (audioDrainThread_.joinable()) audioDrainThread_.join();
+        {
+            std::lock_guard<std::mutex> lock(aacMutex_);
+            if (aacEnc_) {
+                AACENC_InArgs inArgs{};
+                inArgs.numInSamples = -1;
+                AACENC_OutArgs outArgs{};
+
+                void* outBuffer[] = { aacOutBuf_.data() };
+                INT outBufferIds[] = { OUT_BITSTREAM_DATA };
+                INT outBufferSize[] = { static_cast<INT>(aacOutBuf_.size()) };
+                INT outBufferElSize[] = { sizeof(UCHAR) };
+
+                AACENC_BufDesc outBufDesc{};
+                outBufDesc.numBufs = 1;
+                outBufDesc.bufs = outBuffer;
+                outBufDesc.bufferIdentifiers = outBufferIds;
+                outBufDesc.bufSizes = outBufferSize;
+                outBufDesc.bufElSizes = outBufferElSize;
+
+                while (aacEncEncode(aacEnc_, nullptr, &outBufDesc, &inArgs, &outArgs) == AACENC_OK) {
+                    if (outArgs.numOutBytes > 0 && muxer_) {
+                        int64_t framePtsUs =
+                            firstAudioPtsUs_ + (totalEncodedSamples_ * 1000000LL) / sampleRate_;
+                        muxer_->writeAudioSample(
+                            aacOutBuf_.data(),
+                            static_cast<size_t>(outArgs.numOutBytes),
+                            framePtsUs,
+                            0
+                        );
+                        totalEncodedSamples_ += aacFrameLength_;
+                    } else {
+                        break;
+                    }
+                }
+                aacEncClose(&aacEnc_);
+                aacEnc_ = nullptr;
+            }
+            hasAudio_ = false;
+        }
 
         if (renderer_) {
             renderer_->release();
@@ -184,18 +302,10 @@ public:
             videoCodec_ = nullptr;
         }
 
-        if (audioCodec_) {
-            AMediaCodec_stop(audioCodec_);
-            AMediaCodec_delete(audioCodec_);
-            audioCodec_ = nullptr;
-        }
-
         if (muxer_) {
             muxer_->stopAndRelease();
             muxer_.reset();
         }
-
-        ENG_LOGI("RecorderEngine berhenti bersih dan file MP4 tersimpan");
     }
 
 private:
@@ -228,42 +338,22 @@ private:
         }
     }
 
-    void drainAudioLoop() {
-        AMediaCodecBufferInfo info{};
-        while (true) {
-            ssize_t outIdx = AMediaCodec_dequeueOutputBuffer(audioCodec_, &info, 10000);
-            if (outIdx == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
-                if (!running_.load()) break;
-                continue;
-            } else if (outIdx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
-                AMediaFormat* fmt = AMediaCodec_getOutputFormat(audioCodec_);
-                muxer_->registerAudioTrack(fmt);
-                AMediaFormat_delete(fmt);
-            } else if (outIdx >= 0) {
-                size_t bufSize = 0;
-                uint8_t* data = AMediaCodec_getOutputBuffer(
-                    audioCodec_, static_cast<size_t>(outIdx), &bufSize);
-                if (data && info.size > 0) {
-                    muxer_->writeAudioSample(
-                        data + info.offset,
-                        static_cast<size_t>(info.size),
-                        info.presentationTimeUs,
-                        info.flags);
-                }
-                bool eos = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
-                AMediaCodec_releaseOutputBuffer(audioCodec_, static_cast<size_t>(outIdx), false);
-                if (eos) break;
-            }
-        }
-    }
-
     std::unique_ptr<MediaMuxerPipe> muxer_;
     std::unique_ptr<GlRenderer> renderer_;
     AMediaCodec* videoCodec_ = nullptr;
-    AMediaCodec* audioCodec_ = nullptr;
+
+    std::mutex aacMutex_;
+    HANDLE_AACENCODER aacEnc_ = nullptr;
+    bool hasAudio_ = false;
+    int sampleRate_ = 48000;
+    int channelCount_ = 2;
+    int aacFrameLength_ = 1024;
+    int64_t firstAudioPtsUs_ = -1;
+    int64_t totalEncodedSamples_ = 0;
+    std::vector<int16_t> pcmAccumulator_;
+    std::vector<UCHAR> aacOutBuf_;
 
     std::thread videoDrainThread_;
-    std::thread audioDrainThread_;
     std::atomic<bool> running_{false};
 };
 
@@ -273,10 +363,10 @@ std::unique_ptr<RecorderEngine> gEngine;
 extern "C" {
 
 JNIEXPORT jint JNICALL
-Java_com_ishaq_recorder_NativeBridge_nativePrepare(
+Java_com_ishaq_recorder_NativeBridge_nativePrepareVideo(
         JNIEnv* env, jclass clazz,
-        jint fd, jint canvasW, jint canvasH, jint gameW, jint gameH,
-        jint fps, jint videoBitrate, jint sampleRate, jint channelCount, jint audioBitrate) {
+        jint fd, jint encW, jint encH, jint orientationDegrees, jboolean rotate90,
+        jint fps, jint videoBitrate) {
     (void)env;
     (void)clazz;
     if (gEngine) {
@@ -284,12 +374,23 @@ Java_com_ishaq_recorder_NativeBridge_nativePrepare(
         gEngine.reset();
     }
     gEngine = std::make_unique<RecorderEngine>();
-    int texId = gEngine->prepare(fd, canvasW, canvasH, gameW, gameH,
-                                 fps, videoBitrate, sampleRate, channelCount, audioBitrate);
+    int texId = gEngine->prepareVideo(
+        fd, encW, encH, orientationDegrees, rotate90 == JNI_TRUE, fps, videoBitrate);
     if (texId < 0) {
         gEngine.reset();
     }
     return texId;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_ishaq_recorder_NativeBridge_nativeConfigureAudio(
+        JNIEnv* env, jclass clazz,
+        jboolean enable, jint sampleRate, jint channelCount, jint audioBitrate) {
+    (void)env;
+    (void)clazz;
+    if (!gEngine) return JNI_FALSE;
+    return gEngine->configureAudio(enable == JNI_TRUE, sampleRate, channelCount, audioBitrate)
+               ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL

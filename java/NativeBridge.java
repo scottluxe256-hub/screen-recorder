@@ -10,14 +10,18 @@ public final class NativeBridge {
 
     private NativeBridge() {}
 
-    public static native int nativePrepare(
+    public static native int nativePrepareVideo(
             int fd,
-            int canvasW,
-            int canvasH,
-            int gameW,
-            int gameH,
+            int encW,
+            int encH,
+            int orientationDegrees,
+            boolean rotate90,
             int fps,
-            int videoBitrate,
+            int videoBitrate
+    );
+
+    public static native boolean nativeConfigureAudio(
+            boolean enable,
             int sampleRate,
             int channelCount,
             int audioBitrate

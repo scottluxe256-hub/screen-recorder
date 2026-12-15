@@ -14,10 +14,15 @@
 
 class MediaMuxerPipe {
 public:
-    explicit MediaMuxerPipe(int fd) : outputFd_(fd) {
+    MediaMuxerPipe(int fd, int orientationDegrees)
+        : outputFd_(fd) {
         muxer_ = AMediaMuxer_new(outputFd_, AMEDIAMUXER_OUTPUT_FORMAT_MPEG_4);
         if (!muxer_) {
             LOGE("Gagal membuat AMediaMuxer dari fd=%d", outputFd_);
+            return;
+        }
+        if (orientationDegrees != 0) {
+            AMediaMuxer_setOrientationHint(muxer_, orientationDegrees);
         }
     }
 
@@ -42,8 +47,15 @@ public:
         std::lock_guard<std::mutex> lock(stateMutex_);
         if (!muxer_ || audioTrackIdx_ >= 0) return;
 
+        hasAudio_ = true;
         audioTrackIdx_ = AMediaMuxer_addTrack(muxer_, format);
-        LOGI("Audio track terdaftar: idx=%zd", audioTrackIdx_);
+        LOGI("Audio track FDK-AAC terdaftar: idx=%zd", audioTrackIdx_);
+        tryStartLocked();
+    }
+
+    void disableAudioTrack() {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        hasAudio_ = false;
         tryStartLocked();
     }
 
@@ -65,7 +77,7 @@ public:
     }
 
     void writeAudioSample(const uint8_t* data, size_t size, int64_t rawPtsUs, uint32_t flags) {
-        if (size == 0 || (flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG)) return;
+        if (!hasAudio_ || size == 0 || (flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG)) return;
         if (!waitUntilStarted()) return;
 
         int64_t normPts = normalizeTimestamp(rawPtsUs, false);
@@ -79,12 +91,6 @@ public:
         if (started_ && !aborted_ && audioTrackIdx_ >= 0) {
             AMediaMuxer_writeSampleData(muxer_, static_cast<size_t>(audioTrackIdx_), data, &info);
         }
-    }
-
-    void abortWait() {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        aborted_ = true;
-        startCv_.notify_all();
     }
 
     void stopAndRelease() {
@@ -112,11 +118,12 @@ public:
 
 private:
     void tryStartLocked() {
-        if (videoTrackIdx_ >= 0 && audioTrackIdx_ >= 0 && !started_ && !aborted_) {
+        bool audioReady = !hasAudio_ || (audioTrackIdx_ >= 0);
+        if (videoTrackIdx_ >= 0 && audioReady && !started_ && !aborted_) {
             media_status_t status = AMediaMuxer_start(muxer_);
             if (status == AMEDIA_OK) {
                 started_ = true;
-                LOGI("AMediaMuxer STARTED (Video + Audio sinkron)");
+                LOGI("AMediaMuxer STARTED (hasAudio=%d)", hasAudio_ ? 1 : 0);
                 startCv_.notify_all();
             } else {
                 LOGE("AMediaMuxer_start gagal: %d", status);
@@ -151,6 +158,7 @@ private:
     }
 
     int outputFd_ = -1;
+    bool hasAudio_ = true;
     AMediaMuxer* muxer_ = nullptr;
     ssize_t videoTrackIdx_ = -1;
     ssize_t audioTrackIdx_ = -1;

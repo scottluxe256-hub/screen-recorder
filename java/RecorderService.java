@@ -11,6 +11,7 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.graphics.Point;
 import android.graphics.SurfaceTexture;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
@@ -30,7 +31,9 @@ import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.provider.MediaStore;
+import android.view.Display;
 import android.view.Surface;
+import android.view.WindowManager;
 import android.widget.Toast;
 
 import java.nio.ByteBuffer;
@@ -39,7 +42,9 @@ import java.util.Date;
 import java.util.Locale;
 
 public class RecorderService extends Service {
-    public static final String ACTION_INIT = "com.ishaq.recorder.ACTION_INIT";
+    public static final String ACTION_SHOW_BUTTON = "com.ishaq.recorder.ACTION_SHOW_BUTTON";
+    public static final String ACTION_PROJECTION_READY = "com.ishaq.recorder.ACTION_PROJECTION_READY";
+    public static final String ACTION_PROJECTION_DENIED = "com.ishaq.recorder.ACTION_PROJECTION_DENIED";
     public static final String ACTION_STOP_RECORDING = "com.ishaq.recorder.ACTION_STOP_RECORDING";
     public static final String ACTION_EXIT = "com.ishaq.recorder.ACTION_EXIT";
 
@@ -49,15 +54,9 @@ public class RecorderService extends Service {
     private static final String CHANNEL_ID = "vpu_recorder_channel";
     private static final int NOTIF_ID = 1001;
 
-    // Parameter final sesuai VPU Unisoc OMX.sprd.h265.encoder
-    private static final int CANVAS_W = 1600;
-    private static final int CANVAS_H = 896;
-    private static final int GAME_W = 1600;
-    private static final int GAME_H = 720;
     private static final int TARGET_FPS = 60;
-    private static final int VIDEO_BITRATE = 25_000_000; // 25 Mbps VBR
-    private static final int CHANNEL_COUNT = 2;
-    private static final int AUDIO_BITRATE = 256_000; // 256 kbps AAC-LC
+    private static final int VIDEO_BITRATE = 25_000_000; // 25 Mbps VBR HEVC
+    private static final int AUDIO_BITRATE = 320_000;    // 320 kbps FDK-AAC + Afterburner
 
     private MediaProjection mediaProjection;
     private FloatingButton floatingButton;
@@ -70,8 +69,11 @@ public class RecorderService extends Service {
     private SurfaceTexture surfaceTexture;
     private Surface inputSurface;
     private HandlerThread frameThread;
+
     private AudioRecord audioRecord;
     private int audioReadChunkSize = 4096;
+    private int activeSampleRate = 48000;
+    private int activeChannelCount = 2;
     private Thread audioThread;
 
     @Override
@@ -88,25 +90,36 @@ public class RecorderService extends Service {
         }
 
         String action = intent.getAction();
-        if (ACTION_INIT.equals(action)) {
-            startForegroundWithType(buildNotification(false));
+        if (ACTION_SHOW_BUTTON.equals(action)) {
+            startStandbyForeground();
+            ensureFloatingButton().show();
 
+        } else if (ACTION_PROJECTION_READY.equals(action)) {
             int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED);
             Intent resultData = intent.getParcelableExtra(EXTRA_RESULT_DATA);
             if (resultCode != Activity.RESULT_OK || resultData == null) {
-                stopSelf();
+                ensureFloatingButton().resetVisual();
                 return START_NOT_STICKY;
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                        NOTIF_ID,
+                        buildNotification(false),
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                );
             }
 
             if (mediaProjection != null) {
                 mediaProjection.stop();
+                mediaProjection = null;
             }
 
             MediaProjectionManager mpm =
                     (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
             mediaProjection = mpm.getMediaProjection(resultCode, resultData);
             if (mediaProjection == null) {
-                stopSelf();
+                ensureFloatingButton().resetVisual();
                 return START_NOT_STICKY;
             }
 
@@ -116,14 +129,13 @@ public class RecorderService extends Service {
                     if (isRecording) {
                         stopRecording();
                     }
-                    cleanupAndExit();
                 }
             }, mainHandler);
 
-            if (floatingButton == null) {
-                floatingButton = new FloatingButton(this, this::startRecording);
-            }
-            floatingButton.show();
+            ensureFloatingButton().startCountdown();
+
+        } else if (ACTION_PROJECTION_DENIED.equals(action)) {
+            ensureFloatingButton().resetVisual();
 
         } else if (ACTION_STOP_RECORDING.equals(action)) {
             if (isRecording) {
@@ -139,14 +151,54 @@ public class RecorderService extends Service {
         return START_NOT_STICKY;
     }
 
+    private FloatingButton ensureFloatingButton() {
+        if (floatingButton == null) {
+            floatingButton = new FloatingButton(this, new FloatingButton.Listener() {
+                @Override
+                public void onButtonTapped() {
+                    Intent prompt = new Intent(RecorderService.this, ProjectionPromptActivity.class);
+                    prompt.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(prompt);
+                }
+
+                @Override
+                public void onCountdownFinished() {
+                    startRecording();
+                }
+            });
+        }
+        return floatingButton;
+    }
+
+    private void startStandbyForeground() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                    NOTIF_ID,
+                    buildNotification(false),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            );
+        } else {
+            startForeground(NOTIF_ID, buildNotification(false));
+        }
+    }
+
     private void startRecording() {
         if (isRecording || mediaProjection == null) return;
 
         try {
-            // 1. Inisialisasi AudioRecord dulu & cari sample rate yang didukung HAL Unisoc
-            int actualSampleRate = initAudioRecord();
+            WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+            Display display = wm.getDefaultDisplay();
+            Point realSize = new Point();
+            display.getRealSize(realSize);
 
-            // 2. Buat file MP4 tujuan di MediaStore
+            int screenW = (realSize.x / 16) * 16;
+            int screenH = (realSize.y / 16) * 16;
+            boolean isPortrait = screenH > screenW;
+
+            int encW = isPortrait ? screenH : screenW;
+            int encH = isPortrait ? screenW : screenH;
+            int orientationDegrees = isPortrait ? 90 : 0;
+
             ContentResolver resolver = getContentResolver();
             String timestamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
             ContentValues values = new ContentValues();
@@ -166,27 +218,21 @@ public class RecorderService extends Service {
                 throw new IllegalStateException("ParcelFileDescriptor null");
             }
 
-            // 3. Siapkan encoder C++ VPU H.265 + AAC-LC dengan sample rate aktual
+            // 1. Siapkan encoder video VPU H.265 & GL Renderer dulu
             int fd = pfd.detachFd();
-            int texId = NativeBridge.nativePrepare(
-                    fd,
-                    CANVAS_W, CANVAS_H,
-                    GAME_W, GAME_H,
-                    TARGET_FPS, VIDEO_BITRATE,
-                    actualSampleRate, CHANNEL_COUNT, AUDIO_BITRATE
-            );
-
+            int texId = NativeBridge.nativePrepareVideo(
+                    fd, encW, encH, orientationDegrees, isPortrait, TARGET_FPS, VIDEO_BITRATE);
             if (texId < 0) {
-                throw new IllegalStateException("NativeBridge.nativePrepare gagal");
+                throw new IllegalStateException("NativeBridge.nativePrepareVideo gagal");
             }
 
-            // 4. Hubungkan SurfaceTexture & VirtualDisplay 1600x720
+            // 2. Pasang VirtualDisplay DULUAN agar sesi tangkap layar aktif bagi HAL audio Unisoc
             frameThread = new HandlerThread("VPU_FrameThread", Process.THREAD_PRIORITY_DISPLAY);
             frameThread.start();
             Handler frameHandler = new Handler(frameThread.getLooper());
 
             surfaceTexture = new SurfaceTexture(texId);
-            surfaceTexture.setDefaultBufferSize(GAME_W, GAME_H);
+            surfaceTexture.setDefaultBufferSize(screenW, screenH);
             NativeBridge.nativeAttachSurfaceTexture(surfaceTexture);
 
             surfaceTexture.setOnFrameAvailableListener(st -> {
@@ -199,9 +245,9 @@ public class RecorderService extends Service {
 
             int densityDpi = getResources().getDisplayMetrics().densityDpi;
             virtualDisplay = mediaProjection.createVirtualDisplay(
-                    "VPU_ZeroCopy_Display",
-                    GAME_W,
-                    GAME_H,
+                    "VPU_FullScreen_Display",
+                    screenW,
+                    screenH,
                     densityDpi,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                     inputSurface,
@@ -209,10 +255,20 @@ public class RecorderService extends Service {
                     frameHandler
             );
 
-            // 5. Mulai tangkap audio & video bersamaan
+            // 3. Setelah VirtualDisplay aktif, baru buka AudioRecord & FDK-AAC
+            boolean hasAudio = tryInitAudioRecord();
+            NativeBridge.nativeConfigureAudio(
+                    hasAudio, activeSampleRate, activeChannelCount, AUDIO_BITRATE);
+
+            if (!hasAudio) {
+                Toast.makeText(this, "Audio internal diblokir sistem, rekam video saja", Toast.LENGTH_SHORT).show();
+            }
+
             isRecording = true;
-            audioRecord.startRecording();
-            startAudioThread();
+            if (hasAudio && audioRecord != null) {
+                audioRecord.startRecording();
+                startAudioThread();
+            }
 
             notificationManager.notify(NOTIF_ID, buildNotification(true));
 
@@ -220,13 +276,11 @@ public class RecorderService extends Service {
             e.printStackTrace();
             cleanupFailedStart();
             Toast.makeText(this, "Gagal mulai rekam: " + e.getMessage(), Toast.LENGTH_LONG).show();
-            if (floatingButton != null) {
-                floatingButton.show();
-            }
+            ensureFloatingButton().show();
         }
     }
 
-    private int initAudioRecord() {
+    private boolean tryInitAudioRecord() {
         AudioPlaybackCaptureConfiguration captureConfig =
                 new AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
                         .addMatchingUsage(AudioAttributes.USAGE_GAME)
@@ -235,37 +289,41 @@ public class RecorderService extends Service {
                         .build();
 
         int[] candidateRates = {48000, 44100};
-        for (int rate : candidateRates) {
-            int minBufSize = AudioRecord.getMinBufferSize(
-                    rate,
-                    AudioFormat.CHANNEL_IN_STEREO,
-                    AudioFormat.ENCODING_PCM_16BIT
-            );
-            if (minBufSize <= 0) continue;
+        int[] candidateChannels = {AudioFormat.CHANNEL_IN_STEREO, AudioFormat.CHANNEL_IN_MONO};
 
-            int chunkSize = Math.max(minBufSize, 4096);
-            AudioFormat audioFormat = new AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(rate)
-                    .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
-                    .build();
+        for (int chMask : candidateChannels) {
+            for (int rate : candidateRates) {
+                try {
+                    int minBufSize = AudioRecord.getMinBufferSize(
+                            rate, chMask, AudioFormat.ENCODING_PCM_16BIT);
+                    if (minBufSize <= 0) continue;
 
-            AudioRecord candidate = new AudioRecord.Builder()
-                    .setAudioFormat(audioFormat)
-                    .setBufferSizeInBytes(chunkSize * 2)
-                    .setAudioPlaybackCaptureConfig(captureConfig)
-                    .build();
+                    int chunkSize = Math.max(minBufSize, 4096);
+                    AudioFormat audioFormat = new AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(rate)
+                            .setChannelMask(chMask)
+                            .build();
 
-            if (candidate.getState() == AudioRecord.STATE_INITIALIZED) {
-                audioRecord = candidate;
-                audioReadChunkSize = chunkSize;
-                return rate;
-            } else {
-                candidate.release();
+                    AudioRecord candidate = new AudioRecord.Builder()
+                            .setAudioFormat(audioFormat)
+                            .setBufferSizeInBytes(chunkSize * 2)
+                            .setAudioPlaybackCaptureConfig(captureConfig)
+                            .build();
+
+                    if (candidate.getState() == AudioRecord.STATE_INITIALIZED) {
+                        audioRecord = candidate;
+                        audioReadChunkSize = chunkSize;
+                        activeSampleRate = rate;
+                        activeChannelCount = (chMask == AudioFormat.CHANNEL_IN_STEREO) ? 2 : 1;
+                        return true;
+                    } else {
+                        candidate.release();
+                    }
+                } catch (Exception ignored) {}
             }
         }
-
-        throw new IllegalStateException("Driver audio menolak konfigurasi AudioPlaybackCapture");
+        return false;
     }
 
     private void startAudioThread() {
@@ -274,7 +332,7 @@ public class RecorderService extends Service {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
             ByteBuffer directBuf = ByteBuffer.allocateDirect(chunkSize);
 
-            while (isRecording) {
+            while (isRecording && audioRecord != null) {
                 directBuf.clear();
                 int bytesRead = audioRecord.read(directBuf, chunkSize);
                 if (bytesRead > 0 && isRecording) {
@@ -289,9 +347,7 @@ public class RecorderService extends Service {
     private void cleanupFailedStart() {
         isRecording = false;
         if (audioRecord != null) {
-            try {
-                audioRecord.release();
-            } catch (Exception ignored) {}
+            try { audioRecord.release(); } catch (Exception ignored) {}
             audioRecord = null;
         }
         if (virtualDisplay != null) {
@@ -310,10 +366,9 @@ public class RecorderService extends Service {
             frameThread.quitSafely();
             frameThread = null;
         }
+        NativeBridge.nativeStop();
         if (currentVideoUri != null) {
-            try {
-                getContentResolver().delete(currentVideoUri, null, null);
-            } catch (Exception ignored) {}
+            try { getContentResolver().delete(currentVideoUri, null, null); } catch (Exception ignored) {}
             currentVideoUri = null;
         }
     }
@@ -323,9 +378,7 @@ public class RecorderService extends Service {
         isRecording = false;
 
         if (audioThread != null) {
-            try {
-                audioThread.join(1000L);
-            } catch (InterruptedException ignored) {}
+            try { audioThread.join(1000L); } catch (InterruptedException ignored) {}
             audioThread = null;
         }
 
@@ -359,6 +412,11 @@ public class RecorderService extends Service {
 
         NativeBridge.nativeStop();
 
+        if (mediaProjection != null) {
+            mediaProjection.stop();
+            mediaProjection = null;
+        }
+
         if (currentVideoUri != null) {
             ContentValues doneValues = new ContentValues();
             doneValues.put(MediaStore.Video.Media.IS_PENDING, 0);
@@ -367,11 +425,9 @@ public class RecorderService extends Service {
         }
 
         mainHandler.post(() -> {
-            notificationManager.notify(NOTIF_ID, buildNotification(false));
+            startStandbyForeground();
             Toast.makeText(this, "Tersimpan di Movies/VPU_Recorder", Toast.LENGTH_SHORT).show();
-            if (floatingButton != null) {
-                floatingButton.show();
-            }
+            ensureFloatingButton().show();
         });
     }
 
@@ -386,18 +442,6 @@ public class RecorderService extends Service {
         }
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
-    }
-
-    private void startForegroundWithType(Notification notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                    NOTIF_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            );
-        } else {
-            startForeground(NOTIF_ID, notification);
-        }
     }
 
     private Notification buildNotification(boolean recording) {
@@ -417,7 +461,7 @@ public class RecorderService extends Service {
                 .setContentIntent(pendingIntent);
 
         if (recording) {
-            builder.setContentTitle("Sedang Merekam (HEVC 60fps • 25 Mbps)")
+            builder.setContentTitle("Sedang Merekam (HEVC 25Mbps • FDK-AAC)")
                     .setContentText("Ketuk notifikasi ini untuk berhenti & simpan video");
         } else {
             builder.setContentTitle("VPU Recorder Siaga")

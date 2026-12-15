@@ -9,7 +9,6 @@
 #include <thread>
 #include <mutex>
 #include <condition_variable>
-#include <atomic>
 #include <future>
 #include <cstdint>
 
@@ -45,12 +44,20 @@ void main() {
 }
 )";
 
-const GLfloat kQuadVertices[] = {
-    // X,     Y,     U,    V
+// Quad normal (Landscape 1600x720)
+const GLfloat kQuadNormal[] = {
     -1.0f, -1.0f,  0.0f, 0.0f,
      1.0f, -1.0f,  1.0f, 0.0f,
     -1.0f,  1.0f,  0.0f, 1.0f,
      1.0f,  1.0f,  1.0f, 1.0f
+};
+
+// Quad rotasi 90 derajat (Portrait 720x1600 -> buffer VPU 1600x720 + orientationHint 90)
+const GLfloat kQuadRotate90[] = {
+    -1.0f, -1.0f,  0.0f, 1.0f,
+     1.0f, -1.0f,  0.0f, 0.0f,
+    -1.0f,  1.0f,  1.0f, 1.0f,
+     1.0f,  1.0f,  1.0f, 0.0f
 };
 } // namespace
 
@@ -62,12 +69,11 @@ public:
         release();
     }
 
-    int init(ANativeWindow* encoderWindow, int canvasW, int canvasH, int gameW, int gameH) {
+    int init(ANativeWindow* encoderWindow, int encW, int encH, bool rotate90) {
         encoderWindow_ = encoderWindow;
-        canvasW_ = canvasW;
-        canvasH_ = canvasH;
-        gameW_ = gameW;
-        gameH_ = gameH;
+        encW_ = encW;
+        encH_ = encH;
+        rotate90_ = rotate90;
 
         std::promise<int> texPromise;
         auto texFuture = texPromise.get_future();
@@ -84,7 +90,6 @@ public:
         }
         if (jSurfaceTexture != nullptr) {
             surfaceTexture_ = ASurfaceTexture_fromSurfaceTexture(env, jSurfaceTexture);
-            GL_LOGI("ASurfaceTexture berhasil diikat ke GL thread");
         }
     }
 
@@ -114,9 +119,6 @@ private:
         GLint compiled = 0;
         glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
         if (!compiled) {
-            char log[512];
-            glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
-            GL_LOGE("Shader compile error: %s", log);
             glDeleteShader(shader);
             return 0;
         }
@@ -141,30 +143,17 @@ private:
         EGLConfig config;
         EGLint numConfigs = 0;
         if (!eglChooseConfig(eglDisplay_, configAttribs, &config, 1, &numConfigs) || numConfigs < 1) {
-            GL_LOGE("eglChooseConfig gagal");
             return false;
         }
 
-        const EGLint ctxAttribs[] = {
-            EGL_CONTEXT_CLIENT_VERSION, 3,
-            EGL_NONE
-        };
+        const EGLint ctxAttribs[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
         eglContext_ = eglCreateContext(eglDisplay_, config, EGL_NO_CONTEXT, ctxAttribs);
-        if (eglContext_ == EGL_NO_CONTEXT) {
-            GL_LOGE("eglCreateContext gagal");
-            return false;
-        }
+        if (eglContext_ == EGL_NO_CONTEXT) return false;
 
         eglSurface_ = eglCreateWindowSurface(eglDisplay_, config, encoderWindow_, nullptr);
-        if (eglSurface_ == EGL_NO_SURFACE) {
-            GL_LOGE("eglCreateWindowSurface gagal");
-            return false;
-        }
+        if (eglSurface_ == EGL_NO_SURFACE) return false;
 
-        if (!eglMakeCurrent(eglDisplay_, eglSurface_, eglSurface_, eglContext_)) {
-            GL_LOGE("eglMakeCurrent gagal");
-            return false;
-        }
+        if (!eglMakeCurrent(eglDisplay_, eglSurface_, eglSurface_, eglContext_)) return false;
 
         eglPresentationTimeANDROID_ = reinterpret_cast<PFNEGLPRESENTATIONTIMEANDROIDPROC>(
             eglGetProcAddress("eglPresentationTimeANDROID"));
@@ -182,10 +171,7 @@ private:
 
         GLint linked = 0;
         glGetProgramiv(program_, GL_LINK_STATUS, &linked);
-        if (!linked) {
-            GL_LOGE("Program link gagal");
-            return false;
-        }
+        if (!linked) return false;
 
         aPosLoc_ = glGetAttribLocation(program_, "aPos");
         aTexLoc_ = glGetAttribLocation(program_, "aTexCoord");
@@ -194,7 +180,8 @@ private:
 
         glGenBuffers(1, &vbo_);
         glBindBuffer(GL_ARRAY_BUFFER, vbo_);
-        glBufferData(GL_ARRAY_BUFFER, sizeof(kQuadVertices), kQuadVertices, GL_STATIC_DRAW);
+        const GLfloat* quadData = rotate90_ ? kQuadRotate90 : kQuadNormal;
+        glBufferData(GL_ARRAY_BUFFER, sizeof(kQuadNormal), quadData, GL_STATIC_DRAW);
 
         glGenTextures(1, &oesTexId_);
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTexId_);
@@ -204,8 +191,7 @@ private:
         glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
         outTexId = static_cast<int>(oesTexId_);
-        GL_LOGI("EGL + GLES siap (Canvas %dx%d, Game %dx%d, TexID=%d)",
-                canvasW_, canvasH_, gameW_, gameH_, outTexId);
+        GL_LOGI("EGL + GLES full-res siap (%dx%d, rotate90=%d)", encW_, encH_, rotate90_ ? 1 : 0);
         return true;
     }
 
@@ -218,9 +204,8 @@ private:
         }
         texPromise.set_value(texId);
 
-        const int offsetX = (canvasW_ - gameW_) / 2;
-        const int offsetY = (canvasH_ - gameH_) / 2; // 88px atas & bawah
         float texMatrix[16];
+        glViewport(0, 0, encW_, encH_);
 
         while (true) {
             ASurfaceTexture* st = nullptr;
@@ -233,23 +218,12 @@ private:
             }
 
             if (!st) continue;
-
-            if (ASurfaceTexture_updateTexImage(st) != 0) {
-                continue;
-            }
+            if (ASurfaceTexture_updateTexImage(st) != 0) continue;
 
             ASurfaceTexture_getTransformMatrix(st, texMatrix);
             int64_t timestampNs = ASurfaceTexture_getTimestamp(st);
 
-            // 1. Bersihkan seluruh kanvas 1600x896 dengan hitam pekat (#000000)
-            glViewport(0, 0, canvasW_, canvasH_);
-            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-            glClear(GL_COLOR_BUFFER_BIT);
-
-            // 2. Render frame game 1600x720 tepat di tengah (1:1 zero-copy)
-            glViewport(offsetX, offsetY, gameW_, gameH_);
             glUseProgram(program_);
-
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTexId_);
             glUniform1i(uTexLoc_, 0);
@@ -300,15 +274,13 @@ private:
         eglDisplay_ = EGL_NO_DISPLAY;
         eglSurface_ = EGL_NO_SURFACE;
         eglContext_ = EGL_NO_CONTEXT;
-        GL_LOGI("EGL + GLES dibersihkan");
     }
 
     ANativeWindow* encoderWindow_ = nullptr;
     ASurfaceTexture* surfaceTexture_ = nullptr;
-    int canvasW_ = 1600;
-    int canvasH_ = 896;
-    int gameW_ = 1600;
-    int gameH_ = 720;
+    int encW_ = 1600;
+    int encH_ = 720;
+    bool rotate90_ = false;
 
     EGLDisplay eglDisplay_ = EGL_NO_DISPLAY;
     EGLContext eglContext_ = EGL_NO_CONTEXT;
