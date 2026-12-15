@@ -56,7 +56,6 @@ public class RecorderService extends Service {
     private static final int GAME_H = 720;
     private static final int TARGET_FPS = 60;
     private static final int VIDEO_BITRATE = 25_000_000; // 25 Mbps VBR
-    private static final int SAMPLE_RATE = 48_000;
     private static final int CHANNEL_COUNT = 2;
     private static final int AUDIO_BITRATE = 256_000; // 256 kbps AAC-LC
 
@@ -72,6 +71,7 @@ public class RecorderService extends Service {
     private Surface inputSurface;
     private HandlerThread frameThread;
     private AudioRecord audioRecord;
+    private int audioReadChunkSize = 4096;
     private Thread audioThread;
 
     @Override
@@ -110,7 +110,6 @@ public class RecorderService extends Service {
                 return START_NOT_STICKY;
             }
 
-            // Wajib didaftarkan sebelum capture pada Android 14+ (targetSdk 34)
             mediaProjection.registerCallback(new MediaProjection.Callback() {
                 @Override
                 public void onStop() {
@@ -144,6 +143,10 @@ public class RecorderService extends Service {
         if (isRecording || mediaProjection == null) return;
 
         try {
+            // 1. Inisialisasi AudioRecord dulu & cari sample rate yang didukung HAL Unisoc
+            int actualSampleRate = initAudioRecord();
+
+            // 2. Buat file MP4 tujuan di MediaStore
             ContentResolver resolver = getContentResolver();
             String timestamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
             ContentValues values = new ContentValues();
@@ -163,19 +166,21 @@ public class RecorderService extends Service {
                 throw new IllegalStateException("ParcelFileDescriptor null");
             }
 
+            // 3. Siapkan encoder C++ VPU H.265 + AAC-LC dengan sample rate aktual
             int fd = pfd.detachFd();
             int texId = NativeBridge.nativePrepare(
                     fd,
                     CANVAS_W, CANVAS_H,
                     GAME_W, GAME_H,
                     TARGET_FPS, VIDEO_BITRATE,
-                    SAMPLE_RATE, CHANNEL_COUNT, AUDIO_BITRATE
+                    actualSampleRate, CHANNEL_COUNT, AUDIO_BITRATE
             );
 
             if (texId < 0) {
                 throw new IllegalStateException("NativeBridge.nativePrepare gagal");
             }
 
+            // 4. Hubungkan SurfaceTexture & VirtualDisplay 1600x720
             frameThread = new HandlerThread("VPU_FrameThread", Process.THREAD_PRIORITY_DISPLAY);
             frameThread.start();
             Handler frameHandler = new Handler(frameThread.getLooper());
@@ -204,23 +209,24 @@ public class RecorderService extends Service {
                     frameHandler
             );
 
-            setupInternalAudioCapture();
-
+            // 5. Mulai tangkap audio & video bersamaan
             isRecording = true;
-            audioThread.start();
+            audioRecord.startRecording();
+            startAudioThread();
+
             notificationManager.notify(NOTIF_ID, buildNotification(true));
 
         } catch (Exception e) {
             e.printStackTrace();
-            isRecording = false;
-            Toast.makeText(this, "Gagal mulai rekam: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            cleanupFailedStart();
+            Toast.makeText(this, "Gagal mulai rekam: " + e.getMessage(), Toast.LENGTH_LONG).show();
             if (floatingButton != null) {
                 floatingButton.show();
             }
         }
     }
 
-    private void setupInternalAudioCapture() {
+    private int initAudioRecord() {
         AudioPlaybackCaptureConfiguration captureConfig =
                 new AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
                         .addMatchingUsage(AudioAttributes.USAGE_GAME)
@@ -228,40 +234,88 @@ public class RecorderService extends Service {
                         .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
                         .build();
 
-        AudioFormat audioFormat = new AudioFormat.Builder()
-                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(SAMPLE_RATE)
-                .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
-                .build();
+        int[] candidateRates = {48000, 44100};
+        for (int rate : candidateRates) {
+            int minBufSize = AudioRecord.getMinBufferSize(
+                    rate,
+                    AudioFormat.CHANNEL_IN_STEREO,
+                    AudioFormat.ENCODING_PCM_16BIT
+            );
+            if (minBufSize <= 0) continue;
 
-        int minBufSize = AudioRecord.getMinBufferSize(
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_STEREO,
-                AudioFormat.ENCODING_PCM_16BIT
-        );
-        final int readChunkSize = Math.max(minBufSize, 4096);
+            int chunkSize = Math.max(minBufSize, 4096);
+            AudioFormat audioFormat = new AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(rate)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                    .build();
 
-        audioRecord = new AudioRecord.Builder()
-                .setAudioFormat(audioFormat)
-                .setBufferSizeInBytes(readChunkSize * 2)
-                .setAudioPlaybackCaptureConfig(captureConfig)
-                .build();
+            AudioRecord candidate = new AudioRecord.Builder()
+                    .setAudioFormat(audioFormat)
+                    .setBufferSizeInBytes(chunkSize * 2)
+                    .setAudioPlaybackCaptureConfig(captureConfig)
+                    .build();
 
-        audioRecord.startRecording();
+            if (candidate.getState() == AudioRecord.STATE_INITIALIZED) {
+                audioRecord = candidate;
+                audioReadChunkSize = chunkSize;
+                return rate;
+            } else {
+                candidate.release();
+            }
+        }
 
+        throw new IllegalStateException("Driver audio menolak konfigurasi AudioPlaybackCapture");
+    }
+
+    private void startAudioThread() {
+        final int chunkSize = audioReadChunkSize;
         audioThread = new Thread(() -> {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
-            ByteBuffer directBuf = ByteBuffer.allocateDirect(readChunkSize);
+            ByteBuffer directBuf = ByteBuffer.allocateDirect(chunkSize);
 
             while (isRecording) {
                 directBuf.clear();
-                int bytesRead = audioRecord.read(directBuf, readChunkSize);
+                int bytesRead = audioRecord.read(directBuf, chunkSize);
                 if (bytesRead > 0 && isRecording) {
                     long ptsUs = System.nanoTime() / 1000L;
                     NativeBridge.nativePushAudio(directBuf, bytesRead, ptsUs);
                 }
             }
         }, "VPU_AudioThread");
+        audioThread.start();
+    }
+
+    private void cleanupFailedStart() {
+        isRecording = false;
+        if (audioRecord != null) {
+            try {
+                audioRecord.release();
+            } catch (Exception ignored) {}
+            audioRecord = null;
+        }
+        if (virtualDisplay != null) {
+            virtualDisplay.release();
+            virtualDisplay = null;
+        }
+        if (inputSurface != null) {
+            inputSurface.release();
+            inputSurface = null;
+        }
+        if (surfaceTexture != null) {
+            surfaceTexture.release();
+            surfaceTexture = null;
+        }
+        if (frameThread != null) {
+            frameThread.quitSafely();
+            frameThread = null;
+        }
+        if (currentVideoUri != null) {
+            try {
+                getContentResolver().delete(currentVideoUri, null, null);
+            } catch (Exception ignored) {}
+            currentVideoUri = null;
+        }
     }
 
     private void stopRecording() {
