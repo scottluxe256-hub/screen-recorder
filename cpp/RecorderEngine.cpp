@@ -74,7 +74,7 @@ public:
         }
 
         renderer_ = std::make_unique<GlRenderer>();
-        int texId = renderer_->init(encoderWindow, encW, encH, rotate90);
+        int texId = renderer_->init(encoderWindow, encW, encH, rotate90, fps);
         if (texId < 0) {
             return -1;
         }
@@ -108,7 +108,7 @@ public:
 
         CHANNEL_MODE chMode = (channelCount == 1) ? MODE_1 : MODE_2;
         bool ok = true;
-        ok &= (aacEncoder_SetParam(aacEnc_, AACENC_AOT, 2) == AACENC_OK);
+        ok &= (aacEncoder_SetParam(aacEnc_, AACENC_AOT, 2) == AACENC_OK); // AAC-LC
         ok &= (aacEncoder_SetParam(aacEnc_, AACENC_SAMPLERATE, static_cast<UINT>(sampleRate)) == AACENC_OK);
         ok &= (aacEncoder_SetParam(aacEnc_, AACENC_CHANNELMODE, chMode) == AACENC_OK);
         ok &= (aacEncoder_SetParam(aacEnc_, AACENC_CHANNELORDER, 1) == AACENC_OK);
@@ -156,7 +156,7 @@ public:
         AMediaFormat_delete(aFmt);
 
         hasAudio_ = true;
-        ENG_LOGI("FDK-AAC aktif: %d Hz, %d ch, %d bps", sampleRate, channelCount, audioBitrate);
+        ENG_LOGI("FDK-AAC LC aktif: %d Hz, %d ch, %d bps", sampleRate, channelCount, audioBitrate);
         return true;
     }
 

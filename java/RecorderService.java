@@ -56,7 +56,7 @@ public class RecorderService extends Service {
 
     private static final int TARGET_FPS = 60;
     private static final int VIDEO_BITRATE = 25_000_000; // 25 Mbps VBR HEVC
-    private static final int AUDIO_BITRATE = 320_000;    // 320 kbps FDK-AAC + Afterburner
+    private static final int AUDIO_BITRATE = 192_000;    // 192 kbps FDK-AAC LC + Afterburner
 
     private MediaProjection mediaProjection;
     private FloatingButton floatingButton;
@@ -472,7 +472,7 @@ public class RecorderService extends Service {
                 .setContentIntent(pendingIntent);
 
         if (recording) {
-            builder.setContentTitle("Sedang Merekam (HEVC 60fps • FDK-AAC)")
+            builder.setContentTitle("Sedang Merekam (HEVC 60fps • AAC-LC 192k)")
                     .setContentText("Ketuk notifikasi ini untuk berhenti & simpan video");
         } else {
             builder.setContentTitle("VPU Recorder Siaga")

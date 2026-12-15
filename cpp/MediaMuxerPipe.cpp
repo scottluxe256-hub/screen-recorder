@@ -63,7 +63,7 @@ public:
         if (size == 0 || (flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG)) return;
         if (!waitUntilStarted()) return;
 
-        int64_t normPts = normalizeTimestamp(rawPtsUs, true);
+        int64_t normPts = normalizeVideoPts(rawPtsUs);
         AMediaCodecBufferInfo info{};
         info.offset = 0;
         info.size = static_cast<int32_t>(size);
@@ -80,7 +80,7 @@ public:
         if (!hasAudio_ || size == 0 || (flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG)) return;
         if (!waitUntilStarted()) return;
 
-        int64_t normPts = normalizeTimestamp(rawPtsUs, false);
+        int64_t normPts = normalizeAudioPts(rawPtsUs);
         AMediaCodecBufferInfo info{};
         info.offset = 0;
         info.size = static_cast<int32_t>(size);
@@ -123,7 +123,7 @@ private:
             media_status_t status = AMediaMuxer_start(muxer_);
             if (status == AMEDIA_OK) {
                 started_ = true;
-                LOGI("AMediaMuxer STARTED (hasAudio=%d)", hasAudio_ ? 1 : 0);
+                LOGI("AMediaMuxer STARTED (CFR Video + Audio)");
                 startCv_.notify_all();
             } else {
                 LOGE("AMediaMuxer_start gagal: %d", status);
@@ -137,23 +137,29 @@ private:
         return started_ && !aborted_;
     }
 
-    int64_t normalizeTimestamp(int64_t rawPtsUs, bool isVideo) {
+    int64_t normalizeVideoPts(int64_t rawPtsUs) {
         std::lock_guard<std::mutex> lock(ptsMutex_);
         if (basePtsUs_ < 0) {
             basePtsUs_ = rawPtsUs;
         }
         int64_t pts = std::max<int64_t>(0, rawPtsUs - basePtsUs_);
-        if (isVideo) {
-            if (pts <= lastVideoPtsUs_) {
-                pts = lastVideoPtsUs_ + 1;
-            }
-            lastVideoPtsUs_ = pts;
-        } else {
-            if (pts <= lastAudioPtsUs_) {
-                pts = lastAudioPtsUs_ + 1;
-            }
-            lastAudioPtsUs_ = pts;
+        if (pts <= lastVideoPtsUs_) {
+            pts = lastVideoPtsUs_ + 16667;
         }
+        lastVideoPtsUs_ = pts;
+        return pts;
+    }
+
+    int64_t normalizeAudioPts(int64_t rawPtsUs) {
+        std::lock_guard<std::mutex> lock(ptsMutex_);
+        if (basePtsUs_ < 0) {
+            basePtsUs_ = rawPtsUs;
+        }
+        int64_t pts = std::max<int64_t>(0, rawPtsUs - basePtsUs_);
+        if (pts <= lastAudioPtsUs_) {
+            pts = lastAudioPtsUs_ + 1;
+        }
+        lastAudioPtsUs_ = pts;
         return pts;
     }
 

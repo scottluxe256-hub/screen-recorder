@@ -7,6 +7,8 @@
 #include <android/surface_texture_jni.h>
 #include <android/log.h>
 #include <sys/resource.h>
+#include <chrono>
+#include <ctime>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -58,6 +60,12 @@ const GLfloat kQuadRotate90[] = {
     -1.0f,  1.0f,  1.0f, 1.0f,
      1.0f,  1.0f,  1.0f, 0.0f
 };
+
+int64_t getMonotonicNs() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
+}
 } // namespace
 
 class GlRenderer {
@@ -68,11 +76,12 @@ public:
         release();
     }
 
-    int init(ANativeWindow* encoderWindow, int encW, int encH, bool rotate90) {
+    int init(ANativeWindow* encoderWindow, int encW, int encH, bool rotate90, int fps) {
         encoderWindow_ = encoderWindow;
         encW_ = encW;
         encH_ = encH;
         rotate90_ = rotate90;
+        fps_ = (fps > 0) ? fps : 60;
 
         std::promise<int> texPromise;
         auto texFuture = texPromise.get_future();
@@ -89,13 +98,14 @@ public:
         }
         if (jSurfaceTexture != nullptr) {
             surfaceTexture_ = ASurfaceTexture_fromSurfaceTexture(env, jSurfaceTexture);
+            cv_.notify_all();
         }
     }
 
     void notifyFrameAvailable() {
         std::lock_guard<std::mutex> lock(mutex_);
         pendingFrames_++;
-        cv_.notify_one();
+        cv_.notify_all();
     }
 
     void release() {
@@ -191,7 +201,8 @@ private:
         glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
         outTexId = static_cast<int>(oesTexId_);
-        GL_LOGI("EGL + GLES full-res siap (%dx%d, rotate90=%d)", encW_, encH_, rotate90_ ? 1 : 0);
+        GL_LOGI("EGL + GLES CFR %dfps siap (%dx%d, rotate90=%d)",
+                fps_, encW_, encH_, rotate90_ ? 1 : 0);
         return true;
     }
 
@@ -205,24 +216,64 @@ private:
         }
         texPromise.set_value(texId);
 
-        float texMatrix[16];
+        // Tunggu sampai frame layar pertama tersedia sebelum detak CFR dimulai
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            cv_.wait(lock, [this]() {
+                return (surfaceTexture_ != nullptr && pendingFrames_ > 0) || stopRequested_;
+            });
+            if (stopRequested_) {
+                cleanupEglAndGl();
+                return;
+            }
+        }
+
+        const auto startSteady = std::chrono::steady_clock::now();
+        const int64_t startMonoNs = getMonotonicNs();
+        int64_t frameIndex = 0;
+
+        float texMatrix[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1
+        };
+        bool hasValidTexture = false;
         glViewport(0, 0, encW_, encH_);
 
         while (true) {
+            const int64_t frameOffsetNs = (frameIndex * 1000000000LL) / fps_;
+            const auto targetSteady = startSteady + std::chrono::nanoseconds(frameOffsetNs);
+
             ASurfaceTexture* st = nullptr;
+            int framesToConsume = 0;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
-                cv_.wait(lock, [this]() { return pendingFrames_ > 0 || stopRequested_; });
+                if (frameIndex > 0) {
+                    cv_.wait_until(lock, targetSteady, [this]() { return stopRequested_; });
+                }
                 if (stopRequested_) break;
-                pendingFrames_--;
                 st = surfaceTexture_;
+                framesToConsume = pendingFrames_;
+                pendingFrames_ = 0;
             }
 
             if (!st) continue;
-            if (ASurfaceTexture_updateTexImage(st) != 0) continue;
 
-            ASurfaceTexture_getTransformMatrix(st, texMatrix);
-            int64_t timestampNs = ASurfaceTexture_getTimestamp(st);
+            if (framesToConsume > 0) {
+                bool updated = false;
+                for (int i = 0; i < framesToConsume; ++i) {
+                    if (ASurfaceTexture_updateTexImage(st) == 0) {
+                        updated = true;
+                    }
+                }
+                if (updated) {
+                    ASurfaceTexture_getTransformMatrix(st, texMatrix);
+                    hasValidTexture = true;
+                }
+            }
+
+            if (!hasValidTexture) continue;
 
             glUseProgram(program_);
             glActiveTexture(GL_TEXTURE0);
@@ -243,10 +294,12 @@ private:
             glDisableVertexAttribArray(static_cast<GLuint>(aPosLoc_));
             glDisableVertexAttribArray(static_cast<GLuint>(aTexLoc_));
 
-            if (eglPresentationTimeANDROID_ && timestampNs > 0) {
-                eglPresentationTimeANDROID_(eglDisplay_, eglSurface_, timestampNs);
+            const int64_t ptsNs = startMonoNs + frameOffsetNs;
+            if (eglPresentationTimeANDROID_) {
+                eglPresentationTimeANDROID_(eglDisplay_, eglSurface_, ptsNs);
             }
             eglSwapBuffers(eglDisplay_, eglSurface_);
+            frameIndex++;
         }
 
         cleanupEglAndGl();
@@ -282,6 +335,7 @@ private:
     int encW_ = 1600;
     int encH_ = 720;
     bool rotate90_ = false;
+    int fps_ = 60;
 
     EGLDisplay eglDisplay_ = EGL_NO_DISPLAY;
     EGLContext eglContext_ = EGL_NO_CONTEXT;
