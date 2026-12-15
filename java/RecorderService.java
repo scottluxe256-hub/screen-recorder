@@ -102,7 +102,14 @@ public class RecorderService extends Service {
                 return START_NOT_STICKY;
             }
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(
+                        NOTIF_ID,
+                        buildNotification(false),
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                                | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                );
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                         NOTIF_ID,
                         buildNotification(false),
@@ -218,7 +225,6 @@ public class RecorderService extends Service {
                 throw new IllegalStateException("ParcelFileDescriptor null");
             }
 
-            // 1. Siapkan encoder video VPU H.265 & GL Renderer dulu
             int fd = pfd.detachFd();
             int texId = NativeBridge.nativePrepareVideo(
                     fd, encW, encH, orientationDegrees, isPortrait, TARGET_FPS, VIDEO_BITRATE);
@@ -226,8 +232,7 @@ public class RecorderService extends Service {
                 throw new IllegalStateException("NativeBridge.nativePrepareVideo gagal");
             }
 
-            // 2. Pasang VirtualDisplay DULUAN agar sesi tangkap layar aktif bagi HAL audio Unisoc
-            frameThread = new HandlerThread("VPU_FrameThread", Process.THREAD_PRIORITY_DISPLAY);
+            frameThread = new HandlerThread("VPU_FrameThread", Process.THREAD_PRIORITY_URGENT_DISPLAY);
             frameThread.start();
             Handler frameHandler = new Handler(frameThread.getLooper());
 
@@ -255,13 +260,12 @@ public class RecorderService extends Service {
                     frameHandler
             );
 
-            // 3. Setelah VirtualDisplay aktif, baru buka AudioRecord & FDK-AAC
             boolean hasAudio = tryInitAudioRecord();
             NativeBridge.nativeConfigureAudio(
                     hasAudio, activeSampleRate, activeChannelCount, AUDIO_BITRATE);
 
             if (!hasAudio) {
-                Toast.makeText(this, "Audio internal diblokir sistem, rekam video saja", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "Audio internal tidak tersedia, merekam video saja", Toast.LENGTH_SHORT).show();
             }
 
             isRecording = true;
@@ -281,46 +285,53 @@ public class RecorderService extends Service {
     }
 
     private boolean tryInitAudioRecord() {
-        AudioPlaybackCaptureConfiguration captureConfig =
+        AudioPlaybackCaptureConfiguration[] configs = new AudioPlaybackCaptureConfiguration[] {
+                new AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
+                        .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                        .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                        .build(),
                 new AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
                         .addMatchingUsage(AudioAttributes.USAGE_GAME)
                         .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                         .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                        .build();
+                        .build()
+        };
 
         int[] candidateRates = {48000, 44100};
         int[] candidateChannels = {AudioFormat.CHANNEL_IN_STEREO, AudioFormat.CHANNEL_IN_MONO};
 
-        for (int chMask : candidateChannels) {
-            for (int rate : candidateRates) {
-                try {
-                    int minBufSize = AudioRecord.getMinBufferSize(
-                            rate, chMask, AudioFormat.ENCODING_PCM_16BIT);
-                    if (minBufSize <= 0) continue;
+        for (AudioPlaybackCaptureConfiguration config : configs) {
+            for (int chMask : candidateChannels) {
+                for (int rate : candidateRates) {
+                    try {
+                        int minBufSize = AudioRecord.getMinBufferSize(
+                                rate, chMask, AudioFormat.ENCODING_PCM_16BIT);
+                        if (minBufSize <= 0) continue;
 
-                    int chunkSize = Math.max(minBufSize, 4096);
-                    AudioFormat audioFormat = new AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(rate)
-                            .setChannelMask(chMask)
-                            .build();
+                        int chunkSize = Math.max(minBufSize, 4096);
+                        AudioFormat audioFormat = new AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(rate)
+                                .setChannelMask(chMask)
+                                .build();
 
-                    AudioRecord candidate = new AudioRecord.Builder()
-                            .setAudioFormat(audioFormat)
-                            .setBufferSizeInBytes(chunkSize * 2)
-                            .setAudioPlaybackCaptureConfig(captureConfig)
-                            .build();
+                        AudioRecord candidate = new AudioRecord.Builder()
+                                .setAudioFormat(audioFormat)
+                                .setBufferSizeInBytes(chunkSize * 2)
+                                .setAudioPlaybackCaptureConfig(config)
+                                .build();
 
-                    if (candidate.getState() == AudioRecord.STATE_INITIALIZED) {
-                        audioRecord = candidate;
-                        audioReadChunkSize = chunkSize;
-                        activeSampleRate = rate;
-                        activeChannelCount = (chMask == AudioFormat.CHANNEL_IN_STEREO) ? 2 : 1;
-                        return true;
-                    } else {
-                        candidate.release();
-                    }
-                } catch (Exception ignored) {}
+                        if (candidate.getState() == AudioRecord.STATE_INITIALIZED) {
+                            audioRecord = candidate;
+                            audioReadChunkSize = chunkSize;
+                            activeSampleRate = rate;
+                            activeChannelCount = (chMask == AudioFormat.CHANNEL_IN_STEREO) ? 2 : 1;
+                            return true;
+                        } else {
+                            candidate.release();
+                        }
+                    } catch (Exception ignored) {}
+                }
             }
         }
         return false;
@@ -461,7 +472,7 @@ public class RecorderService extends Service {
                 .setContentIntent(pendingIntent);
 
         if (recording) {
-            builder.setContentTitle("Sedang Merekam (HEVC 25Mbps • FDK-AAC)")
+            builder.setContentTitle("Sedang Merekam (HEVC 60fps • FDK-AAC)")
                     .setContentText("Ketuk notifikasi ini untuk berhenti & simpan video");
         } else {
             builder.setContentTitle("VPU Recorder Siaga")

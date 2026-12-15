@@ -3,6 +3,7 @@
 #include <media/NdkMediaFormat.h>
 #include <android/native_window.h>
 #include <android/log.h>
+#include <sys/resource.h>
 #include <thread>
 #include <atomic>
 #include <memory>
@@ -53,6 +54,8 @@ public:
         AMediaFormat_setInt32(vFmt, "bitrate-mode", kBitrateModeVBR);
         AMediaFormat_setInt32(vFmt, "profile", kHevcProfileMain);
         AMediaFormat_setInt32(vFmt, "level", kHevcMainTierLvl51);
+        AMediaFormat_setInt32(vFmt, "operating-rate", fps);
+        AMediaFormat_setInt32(vFmt, "priority", 0);
 
         media_status_t status = AMediaCodec_configure(
             videoCodec_, vFmt, nullptr, nullptr, AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
@@ -105,7 +108,7 @@ public:
 
         CHANNEL_MODE chMode = (channelCount == 1) ? MODE_1 : MODE_2;
         bool ok = true;
-        ok &= (aacEncoder_SetParam(aacEnc_, AACENC_AOT, 2) == AACENC_OK); // AAC-LC
+        ok &= (aacEncoder_SetParam(aacEnc_, AACENC_AOT, 2) == AACENC_OK);
         ok &= (aacEncoder_SetParam(aacEnc_, AACENC_SAMPLERATE, static_cast<UINT>(sampleRate)) == AACENC_OK);
         ok &= (aacEncoder_SetParam(aacEnc_, AACENC_CHANNELMODE, chMode) == AACENC_OK);
         ok &= (aacEncoder_SetParam(aacEnc_, AACENC_CHANNELORDER, 1) == AACENC_OK);
@@ -153,8 +156,7 @@ public:
         AMediaFormat_delete(aFmt);
 
         hasAudio_ = true;
-        ENG_LOGI("FDK-AAC aktif: %d Hz, %d ch, %d bps, frameLen=%d",
-                 sampleRate, channelCount, audioBitrate, aacFrameLength_);
+        ENG_LOGI("FDK-AAC aktif: %d Hz, %d ch, %d bps", sampleRate, channelCount, audioBitrate);
         return true;
     }
 
@@ -310,6 +312,7 @@ public:
 
 private:
     void drainVideoLoop() {
+        setpriority(PRIO_PROCESS, 0, -8);
         AMediaCodecBufferInfo info{};
         while (true) {
             ssize_t outIdx = AMediaCodec_dequeueOutputBuffer(videoCodec_, &info, 10000);

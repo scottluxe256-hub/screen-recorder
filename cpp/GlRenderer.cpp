@@ -6,6 +6,7 @@
 #include <android/surface_texture.h>
 #include <android/surface_texture_jni.h>
 #include <android/log.h>
+#include <sys/resource.h>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -44,7 +45,6 @@ void main() {
 }
 )";
 
-// Quad normal (Landscape 1600x720)
 const GLfloat kQuadNormal[] = {
     -1.0f, -1.0f,  0.0f, 0.0f,
      1.0f, -1.0f,  1.0f, 0.0f,
@@ -52,7 +52,6 @@ const GLfloat kQuadNormal[] = {
      1.0f,  1.0f,  1.0f, 1.0f
 };
 
-// Quad rotasi 90 derajat (Portrait 720x1600 -> buffer VPU 1600x720 + orientationHint 90)
 const GLfloat kQuadRotate90[] = {
     -1.0f, -1.0f,  0.0f, 1.0f,
      1.0f, -1.0f,  0.0f, 0.0f,
@@ -155,6 +154,7 @@ private:
 
         if (!eglMakeCurrent(eglDisplay_, eglSurface_, eglSurface_, eglContext_)) return false;
 
+        eglSwapInterval(eglDisplay_, 0);
         eglPresentationTimeANDROID_ = reinterpret_cast<PFNEGLPRESENTATIONTIMEANDROIDPROC>(
             eglGetProcAddress("eglPresentationTimeANDROID"));
 
@@ -196,6 +196,7 @@ private:
     }
 
     void renderLoop(std::promise<int> texPromise) {
+        setpriority(PRIO_PROCESS, 0, -8);
         int texId = -1;
         if (!setupEglAndGl(texId)) {
             texPromise.set_value(-1);
