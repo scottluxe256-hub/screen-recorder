@@ -23,7 +23,6 @@ namespace {
 constexpr int32_t kColorFormatSurface = 0x7F000789;
 constexpr int32_t kBitrateModeVBR     = 1;
 constexpr int32_t kHevcProfileMain    = 0x01;
-constexpr int32_t kHevcMainTierLvl51  = 0x10000;
 
 class RecorderEngine {
 public:
@@ -52,7 +51,6 @@ public:
         AMediaFormat_setInt32(vFmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, kColorFormatSurface);
         AMediaFormat_setInt32(vFmt, "bitrate-mode", kBitrateModeVBR);
         AMediaFormat_setInt32(vFmt, "profile", kHevcProfileMain);
-        AMediaFormat_setInt32(vFmt, "level", kHevcMainTierLvl51);
         AMediaFormat_setInt32(vFmt, "operating-rate", fps);
         AMediaFormat_setInt32(vFmt, "priority", 0);
         AMediaFormat_setInt64(vFmt, "repeat-previous-frame-after", 1000000LL / fps);

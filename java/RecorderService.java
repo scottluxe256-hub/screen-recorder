@@ -23,9 +23,9 @@ import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
-import android.os.Handler;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.provider.MediaStore;
@@ -53,7 +53,7 @@ public class RecorderService extends Service {
     private static final int NOTIF_ID = 1001;
 
     private static final int TARGET_FPS = 60;
-    private static final int VIDEO_BITRATE = 25_000_000; // 25 Mbps VBR HEVC
+    private static final int VIDEO_BITRATE = 35_000_000; // 35 Mbps VBR HEVC
     private static final int AUDIO_BITRATE = 192_000;    // 192 kbps FDK-AAC LC + Afterburner
 
     private MediaProjection mediaProjection;
@@ -436,7 +436,7 @@ public class RecorderService extends Service {
                 .setContentIntent(pendingIntent);
 
         if (recording) {
-            builder.setContentTitle("Sedang Merekam (HEVC 25Mbps • AAC-LC 192k)")
+            builder.setContentTitle("Sedang Merekam (HEVC 35Mbps • AAC-LC 192k)")
                     .setContentText("Ketuk notifikasi ini untuk berhenti & simpan video");
         } else {
             builder.setContentTitle("VPU Recorder Siaga")
