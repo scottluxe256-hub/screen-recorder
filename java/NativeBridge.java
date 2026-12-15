@@ -1,6 +1,6 @@
 package com.ishaq.recorder;
 
-import android.graphics.SurfaceTexture;
+import android.view.Surface;
 import java.nio.ByteBuffer;
 
 public final class NativeBridge {
@@ -10,12 +10,10 @@ public final class NativeBridge {
 
     private NativeBridge() {}
 
-    public static native int nativePrepareVideo(
+    public static native Surface nativePrepareVideo(
             int fd,
-            int encW,
-            int encH,
-            int orientationDegrees,
-            boolean rotate90,
+            int width,
+            int height,
             int fps,
             int videoBitrate
     );
@@ -26,10 +24,6 @@ public final class NativeBridge {
             int channelCount,
             int audioBitrate
     );
-
-    public static native void nativeAttachSurfaceTexture(SurfaceTexture surfaceTexture);
-
-    public static native void nativeOnFrameAvailable();
 
     public static native void nativePushAudio(ByteBuffer directBuffer, int length, long ptsUs);
 

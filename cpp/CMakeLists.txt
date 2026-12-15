@@ -35,8 +35,6 @@ target_link_options(
 
 find_library(android-lib android REQUIRED)
 find_library(mediandk-lib mediandk REQUIRED)
-find_library(egl-lib EGL REQUIRED)
-find_library(glesv3-lib GLESv3 REQUIRED)
 find_library(log-lib log REQUIRED)
 
 target_link_libraries(
@@ -45,7 +43,5 @@ target_link_libraries(
     fdk-aac
     ${android-lib}
     ${mediandk-lib}
-    ${egl-lib}
-    ${glesv3-lib}
     ${log-lib}
 )

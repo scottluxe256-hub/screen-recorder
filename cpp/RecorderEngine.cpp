@@ -2,6 +2,7 @@
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
 #include <android/native_window.h>
+#include <android/native_window_jni.h>
 #include <android/log.h>
 #include <sys/resource.h>
 #include <thread>
@@ -13,7 +14,6 @@
 
 #include "aacenc_lib.h"
 #include "MediaMuxerPipe.cpp"
-#include "GlRenderer.cpp"
 
 #define ENG_TAG "VPU_Engine"
 #define ENG_LOGI(...) __android_log_print(ANDROID_LOG_INFO, ENG_TAG, __VA_ARGS__)
@@ -27,11 +27,10 @@ constexpr int32_t kHevcMainTierLvl51  = 0x10000;
 
 class RecorderEngine {
 public:
-    int prepareVideo(int fd, int encW, int encH, int orientationDegrees, bool rotate90,
-                     int fps, int videoBitrate) {
-        muxer_ = std::make_unique<MediaMuxerPipe>(fd, orientationDegrees);
+    jobject prepareVideo(JNIEnv* env, int fd, int width, int height, int fps, int videoBitrate) {
+        muxer_ = std::make_unique<MediaMuxerPipe>(fd);
         if (!muxer_->isValid()) {
-            return -1;
+            return nullptr;
         }
 
         videoCodec_ = AMediaCodec_createCodecByName("OMX.sprd.h265.encoder");
@@ -40,13 +39,13 @@ public:
         }
         if (!videoCodec_) {
             ENG_LOGE("Gagal membuat encoder video/hevc");
-            return -1;
+            return nullptr;
         }
 
         AMediaFormat* vFmt = AMediaFormat_new();
         AMediaFormat_setString(vFmt, AMEDIAFORMAT_KEY_MIME, "video/hevc");
-        AMediaFormat_setInt32(vFmt, AMEDIAFORMAT_KEY_WIDTH, encW);
-        AMediaFormat_setInt32(vFmt, AMEDIAFORMAT_KEY_HEIGHT, encH);
+        AMediaFormat_setInt32(vFmt, AMEDIAFORMAT_KEY_WIDTH, width);
+        AMediaFormat_setInt32(vFmt, AMEDIAFORMAT_KEY_HEIGHT, height);
         AMediaFormat_setInt32(vFmt, AMEDIAFORMAT_KEY_BIT_RATE, videoBitrate);
         AMediaFormat_setInt32(vFmt, AMEDIAFORMAT_KEY_FRAME_RATE, fps);
         AMediaFormat_setInt32(vFmt, AMEDIAFORMAT_KEY_I_FRAME_INTERVAL, 1);
@@ -56,6 +55,8 @@ public:
         AMediaFormat_setInt32(vFmt, "level", kHevcMainTierLvl51);
         AMediaFormat_setInt32(vFmt, "operating-rate", fps);
         AMediaFormat_setInt32(vFmt, "priority", 0);
+        AMediaFormat_setInt64(vFmt, "repeat-previous-frame-after", 1000000LL / fps);
+        AMediaFormat_setFloat(vFmt, "max-fps-to-encoder", static_cast<float>(fps));
 
         media_status_t status = AMediaCodec_configure(
             videoCodec_, vFmt, nullptr, nullptr, AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
@@ -63,30 +64,32 @@ public:
 
         if (status != AMEDIA_OK) {
             ENG_LOGE("AMediaCodec_configure video gagal: %d", status);
-            return -1;
+            return nullptr;
         }
 
         ANativeWindow* encoderWindow = nullptr;
         status = AMediaCodec_createInputSurface(videoCodec_, &encoderWindow);
         if (status != AMEDIA_OK || !encoderWindow) {
             ENG_LOGE("AMediaCodec_createInputSurface gagal: %d", status);
-            return -1;
+            return nullptr;
         }
 
-        renderer_ = std::make_unique<GlRenderer>();
-        int texId = renderer_->init(encoderWindow, encW, encH, rotate90, fps);
-        if (texId < 0) {
-            return -1;
+        jobject jSurface = ANativeWindow_toSurface(env, encoderWindow);
+        ANativeWindow_release(encoderWindow);
+        if (!jSurface) {
+            ENG_LOGE("ANativeWindow_toSurface gagal");
+            return nullptr;
         }
 
         if (AMediaCodec_start(videoCodec_) != AMEDIA_OK) {
             ENG_LOGE("Gagal start videoCodec");
-            return -1;
+            return nullptr;
         }
 
         running_.store(true);
         videoDrainThread_ = std::thread(&RecorderEngine::drainVideoLoop, this);
-        return texId;
+        ENG_LOGI("Direct VPU H.265 aktif (%dx%d @ %dfps, %d bps)", width, height, fps, videoBitrate);
+        return jSurface;
     }
 
     bool configureAudio(bool enable, int sampleRate, int channelCount, int audioBitrate) {
@@ -108,7 +111,7 @@ public:
 
         CHANNEL_MODE chMode = (channelCount == 1) ? MODE_1 : MODE_2;
         bool ok = true;
-        ok &= (aacEncoder_SetParam(aacEnc_, AACENC_AOT, 2) == AACENC_OK); // AAC-LC
+        ok &= (aacEncoder_SetParam(aacEnc_, AACENC_AOT, 2) == AACENC_OK);
         ok &= (aacEncoder_SetParam(aacEnc_, AACENC_SAMPLERATE, static_cast<UINT>(sampleRate)) == AACENC_OK);
         ok &= (aacEncoder_SetParam(aacEnc_, AACENC_CHANNELMODE, chMode) == AACENC_OK);
         ok &= (aacEncoder_SetParam(aacEnc_, AACENC_CHANNELORDER, 1) == AACENC_OK);
@@ -158,18 +161,6 @@ public:
         hasAudio_ = true;
         ENG_LOGI("FDK-AAC LC aktif: %d Hz, %d ch, %d bps", sampleRate, channelCount, audioBitrate);
         return true;
-    }
-
-    void attachSurfaceTexture(JNIEnv* env, jobject jSurfaceTexture) {
-        if (renderer_) {
-            renderer_->attachSurfaceTexture(env, jSurfaceTexture);
-        }
-    }
-
-    void onFrameAvailable() {
-        if (running_.load() && renderer_) {
-            renderer_->notifyFrameAvailable();
-        }
     }
 
     void pushAudioPcm(const uint8_t* pcmData, size_t lengthBytes, int64_t ptsUs) {
@@ -293,11 +284,6 @@ public:
             hasAudio_ = false;
         }
 
-        if (renderer_) {
-            renderer_->release();
-            renderer_.reset();
-        }
-
         if (videoCodec_) {
             AMediaCodec_stop(videoCodec_);
             AMediaCodec_delete(videoCodec_);
@@ -342,7 +328,6 @@ private:
     }
 
     std::unique_ptr<MediaMuxerPipe> muxer_;
-    std::unique_ptr<GlRenderer> renderer_;
     AMediaCodec* videoCodec_ = nullptr;
 
     std::mutex aacMutex_;
@@ -365,24 +350,21 @@ std::unique_ptr<RecorderEngine> gEngine;
 
 extern "C" {
 
-JNIEXPORT jint JNICALL
+JNIEXPORT jobject JNICALL
 Java_com_ishaq_recorder_NativeBridge_nativePrepareVideo(
         JNIEnv* env, jclass clazz,
-        jint fd, jint encW, jint encH, jint orientationDegrees, jboolean rotate90,
-        jint fps, jint videoBitrate) {
-    (void)env;
+        jint fd, jint width, jint height, jint fps, jint videoBitrate) {
     (void)clazz;
     if (gEngine) {
         gEngine->stop();
         gEngine.reset();
     }
     gEngine = std::make_unique<RecorderEngine>();
-    int texId = gEngine->prepareVideo(
-        fd, encW, encH, orientationDegrees, rotate90 == JNI_TRUE, fps, videoBitrate);
-    if (texId < 0) {
+    jobject surface = gEngine->prepareVideo(env, fd, width, height, fps, videoBitrate);
+    if (!surface) {
         gEngine.reset();
     }
-    return texId;
+    return surface;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -394,25 +376,6 @@ Java_com_ishaq_recorder_NativeBridge_nativeConfigureAudio(
     if (!gEngine) return JNI_FALSE;
     return gEngine->configureAudio(enable == JNI_TRUE, sampleRate, channelCount, audioBitrate)
                ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT void JNICALL
-Java_com_ishaq_recorder_NativeBridge_nativeAttachSurfaceTexture(
-        JNIEnv* env, jclass clazz, jobject surfaceTexture) {
-    (void)clazz;
-    if (gEngine) {
-        gEngine->attachSurfaceTexture(env, surfaceTexture);
-    }
-}
-
-JNIEXPORT void JNICALL
-Java_com_ishaq_recorder_NativeBridge_nativeOnFrameAvailable(
-        JNIEnv* env, jclass clazz) {
-    (void)env;
-    (void)clazz;
-    if (gEngine) {
-        gEngine->onFrameAvailable();
-    }
 }
 
 JNIEXPORT void JNICALL

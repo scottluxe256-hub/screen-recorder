@@ -14,15 +14,10 @@
 
 class MediaMuxerPipe {
 public:
-    MediaMuxerPipe(int fd, int orientationDegrees)
-        : outputFd_(fd) {
+    explicit MediaMuxerPipe(int fd) : outputFd_(fd) {
         muxer_ = AMediaMuxer_new(outputFd_, AMEDIAMUXER_OUTPUT_FORMAT_MPEG_4);
         if (!muxer_) {
             LOGE("Gagal membuat AMediaMuxer dari fd=%d", outputFd_);
-            return;
-        }
-        if (orientationDegrees != 0) {
-            AMediaMuxer_setOrientationHint(muxer_, orientationDegrees);
         }
     }
 
@@ -123,7 +118,7 @@ private:
             media_status_t status = AMediaMuxer_start(muxer_);
             if (status == AMEDIA_OK) {
                 started_ = true;
-                LOGI("AMediaMuxer STARTED (CFR Video + Audio)");
+                LOGI("AMediaMuxer STARTED (Direct VPU + FDK-AAC)");
                 startCv_.notify_all();
             } else {
                 LOGE("AMediaMuxer_start gagal: %d", status);
@@ -142,12 +137,14 @@ private:
         if (basePtsUs_ < 0) {
             basePtsUs_ = rawPtsUs;
         }
-        int64_t pts = std::max<int64_t>(0, rawPtsUs - basePtsUs_);
-        if (pts <= lastVideoPtsUs_) {
-            pts = lastVideoPtsUs_ + 16667;
+        int64_t rawRel = std::max<int64_t>(0, rawPtsUs - basePtsUs_);
+        int64_t slot = (rawRel + 8333) / 16667;
+        int64_t snappedPts = (slot * 1000000LL) / 60;
+        if (snappedPts <= lastVideoPtsUs_) {
+            snappedPts = lastVideoPtsUs_ + 16667;
         }
-        lastVideoPtsUs_ = pts;
-        return pts;
+        lastVideoPtsUs_ = snappedPts;
+        return snappedPts;
     }
 
     int64_t normalizeAudioPts(int64_t rawPtsUs) {

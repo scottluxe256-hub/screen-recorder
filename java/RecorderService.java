@@ -12,7 +12,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.graphics.Point;
-import android.graphics.SurfaceTexture;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.AudioAttributes;
@@ -24,10 +23,9 @@ import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
-import android.os.Handler;
-import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.Handler;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.provider.MediaStore;
@@ -66,9 +64,7 @@ public class RecorderService extends Service {
     private volatile boolean isRecording = false;
     private Uri currentVideoUri;
     private VirtualDisplay virtualDisplay;
-    private SurfaceTexture surfaceTexture;
     private Surface inputSurface;
-    private HandlerThread frameThread;
 
     private AudioRecord audioRecord;
     private int audioReadChunkSize = 4096;
@@ -198,13 +194,16 @@ public class RecorderService extends Service {
             Point realSize = new Point();
             display.getRealSize(realSize);
 
-            int screenW = (realSize.x / 16) * 16;
-            int screenH = (realSize.y / 16) * 16;
-            boolean isPortrait = screenH > screenW;
+            int encW = (realSize.x / 16) * 16;
+            int encH = (realSize.y / 16) * 16;
 
-            int encW = isPortrait ? screenH : screenW;
-            int encH = isPortrait ? screenW : screenH;
-            int orientationDegrees = isPortrait ? 90 : 0;
+            // Batas tinggi maksimal chip Unisoc OMX.sprd.h265.encoder adalah 1088px:
+            // Landscape (1600x720) jalan penuh 1:1; portrait (720x1600) disesuaikan ke 480x1072.
+            if (encH > 1088) {
+                float scale = 1072f / encH;
+                encW = (Math.round(encW * scale) / 16) * 16;
+                encH = 1072;
+            }
 
             ContentResolver resolver = getContentResolver();
             String timestamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
@@ -226,38 +225,21 @@ public class RecorderService extends Service {
             }
 
             int fd = pfd.detachFd();
-            int texId = NativeBridge.nativePrepareVideo(
-                    fd, encW, encH, orientationDegrees, isPortrait, TARGET_FPS, VIDEO_BITRATE);
-            if (texId < 0) {
+            inputSurface = NativeBridge.nativePrepareVideo(fd, encW, encH, TARGET_FPS, VIDEO_BITRATE);
+            if (inputSurface == null) {
                 throw new IllegalStateException("NativeBridge.nativePrepareVideo gagal");
             }
 
-            frameThread = new HandlerThread("VPU_FrameThread", Process.THREAD_PRIORITY_URGENT_DISPLAY);
-            frameThread.start();
-            Handler frameHandler = new Handler(frameThread.getLooper());
-
-            surfaceTexture = new SurfaceTexture(texId);
-            surfaceTexture.setDefaultBufferSize(screenW, screenH);
-            NativeBridge.nativeAttachSurfaceTexture(surfaceTexture);
-
-            surfaceTexture.setOnFrameAvailableListener(st -> {
-                if (isRecording) {
-                    NativeBridge.nativeOnFrameAvailable();
-                }
-            }, frameHandler);
-
-            inputSurface = new Surface(surfaceTexture);
-
             int densityDpi = getResources().getDisplayMetrics().densityDpi;
             virtualDisplay = mediaProjection.createVirtualDisplay(
-                    "VPU_FullScreen_Display",
-                    screenW,
-                    screenH,
+                    "VPU_Direct_Display",
+                    encW,
+                    encH,
                     densityDpi,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                     inputSurface,
                     null,
-                    frameHandler
+                    mainHandler
             );
 
             boolean hasAudio = tryInitAudioRecord();
@@ -369,14 +351,6 @@ public class RecorderService extends Service {
             inputSurface.release();
             inputSurface = null;
         }
-        if (surfaceTexture != null) {
-            surfaceTexture.release();
-            surfaceTexture = null;
-        }
-        if (frameThread != null) {
-            frameThread.quitSafely();
-            frameThread = null;
-        }
         NativeBridge.nativeStop();
         if (currentVideoUri != null) {
             try { getContentResolver().delete(currentVideoUri, null, null); } catch (Exception ignored) {}
@@ -409,16 +383,6 @@ public class RecorderService extends Service {
         if (inputSurface != null) {
             inputSurface.release();
             inputSurface = null;
-        }
-
-        if (surfaceTexture != null) {
-            surfaceTexture.release();
-            surfaceTexture = null;
-        }
-
-        if (frameThread != null) {
-            frameThread.quitSafely();
-            frameThread = null;
         }
 
         NativeBridge.nativeStop();
@@ -472,7 +436,7 @@ public class RecorderService extends Service {
                 .setContentIntent(pendingIntent);
 
         if (recording) {
-            builder.setContentTitle("Sedang Merekam (HEVC 60fps • AAC-LC 192k)")
+            builder.setContentTitle("Sedang Merekam (HEVC 25Mbps • AAC-LC 192k)")
                     .setContentText("Ketuk notifikasi ini untuk berhenti & simpan video");
         } else {
             builder.setContentTitle("VPU Recorder Siaga")
